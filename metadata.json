@@ -1,0 +1,6 @@
+{
+  "name": "مرسل رموز التحقق SMS",
+  "description": "بوابة إرسال رموز التحقق OTP تلقائياً عبر شريحة الهاتف بين Supabase وتطبيق حساب العامل الذكي",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

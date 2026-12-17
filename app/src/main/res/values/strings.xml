@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">مرسل رموز التحقق SMS</string>
+
+    <!-- Navigation -->
+    <string name="nav_dashboard">الرئيسية</string>
+    <string name="nav_logs">السجل</string>
+    <string name="nav_settings">الإعدادات</string>
+
+    <!-- Notification Channel & Service -->
+    <string name="notification_channel_id">otp_gateway_channel</string>
+    <string name="notification_channel_name">خدمة بوابة إرسال رموز التحقق</string>
+    <string name="notification_channel_desc">إشعار دائم لعمل بوابة إرسال رسائل التحقق تلقائياً في الخلفية</string>
+    <string name="notification_title_running">بوابة رموز التحقق نشطة</string>
+    <string name="notification_title_paused">بوابة رموز التحقق متوقفة مؤقتاً</string>
+    <string name="notification_content_stats">مرسلة: %1$d | معلقة: %2$d | فاشلة: %3$d</string>
+    <string name="notification_action_sync">مزامنة الآن</string>
+    <string name="notification_action_stop">إيقاف</string>
+
+    <!-- Dashboard -->
+    <string name="gateway_active">البوابة نشطة وتستقبل الطلبات</string>
+    <string name="gateway_paused">البوابة متوقفة</string>
+    <string name="gateway_needs_setup">يرجى إكمال إعداد Supabase والصلاحيات</string>
+    <string name="btn_start_gateway">تشغيل البوابة التلقائية</string>
+    <string name="btn_stop_gateway">إيقاف البوابة</string>
+    <string name="btn_sync_now">مزامنة الآن</string>
+    <string name="btn_test_sms">اختبار إرسال SMS حقيقي</string>
+
+    <!-- Stats -->
+    <string name="stat_sent">المرسلة</string>
+    <string name="stat_pending">المعلقة</string>
+    <string name="stat_failed">الفاشلة</string>
+
+    <!-- Status Labels -->
+    <string name="status_pending">معلقة</string>
+    <string name="status_sending">جاري الإرسال</string>
+    <string name="status_retry_wait">بانتظار إعادة المحاولة</string>
+    <string name="status_sent">تم الإرسال</string>
+    <string name="status_failed">فشلت</string>
+
+    <!-- Permissions -->
+    <string name="perm_send_sms_title">صلاحية إرسال الرسائل (SEND_SMS)</string>
+    <string name="perm_phone_state_title">صلاحية قراءة الشرائح (READ_PHONE_STATE)</string>
+    <string name="perm_notifications_title">صلاحية الإشعارات</string>
+    <string name="perm_battery_title">استثناء تحسين البطارية</string>
+    <string name="btn_grant_permission">منح الصلاحية</string>
+
+    <!-- Errors -->
+    <string name="error_no_send_sms_permission">صلاحية إرسال الرسائل (SEND_SMS) غير ممنوحة</string>
+    <string name="error_invalid_phone">رقم الهاتف غير صالح للإرسال الدولي أو اليمني</string>
+    <string name="error_generic_failure">فشل عام من شبكة الاتصال أو الشريحة</string>
+    <string name="error_no_service">لا توجد تغطية شبكة للهاتف</string>
+    <string name="error_radio_off">وضع الطيران مفعل أو الراديو مغلق</string>
+    <string name="error_null_pdu">خطأ في حزمة الرسالة (PDU فارغ)</string>
+    <string name="error_limit_exceeded">تجاوز حد الرسائل المسموح به في النظام</string>
+    <string name="error_short_code_blocked">الرقم محظور أو يتطلب موافقة للأرقام القصيرة</string>
+    <string name="error_dispatch_timeout">انتهت مهلة تأكيد الإرسال من الشريحة</string>
+</resources>

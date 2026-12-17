@@ -1,0 +1,583 @@
+package com.example.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.SimCard
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.WifiTethering
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import com.example.ui.GatewayUiState
+import com.example.ui.components.AndroidLimitationsCard
+import com.example.ui.theme.CrimsonError
+import com.example.ui.theme.EmeraldVibrant
+import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.util.PhoneNumberNormalizer
+import kotlin.math.roundToInt
+
+@Composable
+fun SettingsScreen(
+    state: GatewayUiState,
+    initialApiKey: String,
+    onSelectSim: (Int) -> Unit,
+    onRequestPhoneState: () -> Unit,
+    onSaveSettings: (
+        supabaseUrl: String,
+        apiKey: String,
+        tableName: String,
+        phoneColumn: String,
+        codeColumn: String,
+        messageColumn: String,
+        statusColumn: String,
+        pollIntervalSeconds: Int,
+        maxRetries: Int,
+        smsTemplate: String,
+        autoStartOnBoot: Boolean
+    ) -> Unit,
+    onTestConnection: (
+        supabaseUrl: String,
+        apiKey: String,
+        tableName: String,
+        phoneColumn: String,
+        codeColumn: String,
+        messageColumn: String,
+        statusColumn: String
+    ) -> Unit,
+    onOpenSqlGuide: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var supabaseUrl by remember { mutableStateOf(state.config.supabaseUrl) }
+    var apiKey by remember { mutableStateOf(initialApiKey) }
+    var showApiKey by remember { mutableStateOf(false) }
+    var tableName by remember { mutableStateOf(state.config.tableName) }
+    var phoneColumn by remember { mutableStateOf(state.config.phoneColumn) }
+    var codeColumn by remember { mutableStateOf(state.config.codeColumn) }
+    var messageColumn by remember { mutableStateOf(state.config.messageColumn) }
+    var statusColumn by remember { mutableStateOf(state.config.statusColumn) }
+    var pollSeconds by remember { mutableIntStateOf(state.config.pollIntervalSeconds) }
+    var maxRetries by remember { mutableIntStateOf(state.config.maxRetries) }
+    var smsTemplate by remember { mutableStateOf(state.config.smsTemplate) }
+    var autoStartOnBoot by remember { mutableStateOf(state.config.autoStartOnBoot) }
+    var showAdvancedColumns by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.config.supabaseUrl) {
+        if (supabaseUrl.isBlank() && state.config.supabaseUrl.isNotBlank()) {
+            supabaseUrl = state.config.supabaseUrl
+        }
+    }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 680.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                // 1. SIM Card Selection Card
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.SimCard,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "اختيار شريحة الاتصال للإرسال",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                        }
+
+                        if (!state.permissions.hasReadPhoneState) {
+                            Text(
+                                text = "لمنح التطبيق إمكانية عرض أسماء الشرائح (SIM 1 / SIM 2)، يرجى منح صلاحية قراءة حالة الهاتف.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedButton(
+                                onClick = onRequestPhoneState,
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Text("منح صلاحية قراءة الشرائح")
+                            }
+                        } else {
+                            SimOptionRow(
+                                selected = state.config.selectedSubscriptionId == -1,
+                                title = "الشريحة الافتراضية في النظام",
+                                subtitle = "استخدام إعداد النظام التلقائي للرسائل",
+                                onClick = { onSelectSim(-1) }
+                            )
+                            if (state.sims.isEmpty()) {
+                                Text(
+                                    text = "لم يتم العثور على شرائح SIM نشطة في هذا الجهاز.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                state.sims.forEach { sim ->
+                                    SimOptionRow(
+                                        selected = state.config.selectedSubscriptionId == sim.subscriptionId,
+                                        title = sim.formattedTitle,
+                                        subtitle = if (sim.number.isNotBlank()) sim.number else "معرف الشريحة: ${sim.subscriptionId}",
+                                        onClick = { onSelectSim(sim.subscriptionId) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Supabase Connection Card
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Storage,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = "إعدادات اتصال Supabase",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                            }
+                            TextButton(
+                                onClick = onOpenSqlGuide,
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("مخطط SQL")
+                            }
+                        }
+
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            OutlinedTextField(
+                                value = supabaseUrl,
+                                onValueChange = { supabaseUrl = it },
+                                label = { Text("Supabase Project URL") },
+                                placeholder = { Text("https://xyzcompany.supabase.co") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("supabase_url_input")
+                            )
+
+                            OutlinedTextField(
+                                value = apiKey,
+                                onValueChange = { apiKey = it },
+                                label = {
+                                    Text(
+                                        if (state.hasStoredApiKey && apiKey.isBlank())
+                                            "Supabase API Key (محفوظ ومشفّر)"
+                                        else "Supabase API Key"
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
+                                trailingIcon = {
+                                    IconButton(onClick = { showApiKey = !showApiKey }) {
+                                        Icon(
+                                            imageVector = if (showApiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                            contentDescription = "إظهار أو إخفاء المفتاح"
+                                        )
+                                    }
+                                },
+                                visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("supabase_key_input")
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = tableName,
+                            onValueChange = { tableName = it },
+                            label = { Text("اسم جدول طلبات التحقق") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showAdvancedColumns = !showAdvancedColumns }
+                                .padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "تخصيص أسماء الأعمدة",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Icon(
+                                imageVector = if (showAdvancedColumns) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+
+                        AnimatedVisibility(visible = showAdvancedColumns) {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = phoneColumn,
+                                        onValueChange = { phoneColumn = it },
+                                        label = { Text("عمود الهاتف") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedTextField(
+                                        value = codeColumn,
+                                        onValueChange = { codeColumn = it },
+                                        label = { Text("عمود الرمز") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = statusColumn,
+                                        onValueChange = { statusColumn = it },
+                                        label = { Text("عمود الحالة") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedTextField(
+                                        value = messageColumn,
+                                        onValueChange = { messageColumn = it },
+                                        label = { Text("عمود النص الاختياري") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+
+                        state.connectionTestMessage?.let { msg ->
+                            val success = state.connectionTestSuccess == true
+                            Surface(
+                                color = (if (success) EmeraldVibrant else CrimsonError).copy(alpha = 0.1f),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    (if (success) EmeraldVibrant else CrimsonError).copy(alpha = 0.35f)
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (success) Icons.Default.CheckCircle else Icons.Default.ErrorOutline,
+                                        contentDescription = null,
+                                        tint = if (success) EmeraldVibrant else CrimsonError
+                                    )
+                                    Text(
+                                        text = msg,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (success) EmeraldVibrant else CrimsonError
+                                    )
+                                }
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                onTestConnection(
+                                    supabaseUrl,
+                                    apiKey,
+                                    tableName,
+                                    phoneColumn,
+                                    codeColumn,
+                                    messageColumn,
+                                    statusColumn
+                                )
+                            },
+                            enabled = !state.isTestingConnection,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("test_supabase_button"),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            if (state.isTestingConnection) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Default.WifiTethering, contentDescription = null, modifier = Modifier.size(18.dp))
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("اختبار الاتصال بـ Supabase")
+                        }
+                    }
+                }
+
+                // 3. SMS Template & Retry Policy Card
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = "قالب الرسالة وسياسة المحاولات",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+
+                        OutlinedTextField(
+                            value = smsTemplate,
+                            onValueChange = { smsTemplate = it },
+                            label = { Text("نص رسالة التحقق (استخدم {code} لمكان الرمز)") },
+                            minLines = 2,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        val previewText = remember(smsTemplate) {
+                            PhoneNumberNormalizer.buildMessageBody(smsTemplate, "482910")
+                        }
+                        Text(
+                            text = "معاينة: «$previewText» (${previewText.length} حرف — حد الرسالة العربية الواحدة 70 حرفاً)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        Column {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("فترة فحص الطلبات الجديدة", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    text = "$pollSeconds ثانية",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMonoFamily),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            Slider(
+                                value = pollSeconds.toFloat(),
+                                onValueChange = { pollSeconds = it.roundToInt() },
+                                valueRange = 5f..60f,
+                                steps = 10
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text("الحد الأقصى لإعادة المحاولة عند الفشل", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    text = "تأخير تدريجي: 30 ث ← دقيقتان ← 5 دقائق",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedButton(
+                                    onClick = { if (maxRetries > 0) maxRetries-- },
+                                    modifier = Modifier.height(48.dp)
+                                ) { Text("-") }
+                                Text(
+                                    text = maxRetries.toString(),
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    style = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMonoFamily)
+                                )
+                                OutlinedButton(
+                                    onClick = { if (maxRetries < 10) maxRetries++ },
+                                    modifier = Modifier.height(48.dp)
+                                ) { Text("+") }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("استعادة البوابة تلقائياً بعد إعادة تشغيل الهاتف", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    text = "إعادة تشغيل خدمة الإرسال فور إقلاع الجهاز",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = autoStartOnBoot,
+                                onCheckedChange = { autoStartOnBoot = it }
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                onSaveSettings(
+                                    supabaseUrl,
+                                    apiKey,
+                                    tableName,
+                                    phoneColumn,
+                                    codeColumn,
+                                    messageColumn,
+                                    statusColumn,
+                                    pollSeconds,
+                                    maxRetries,
+                                    smsTemplate,
+                                    autoStartOnBoot
+                                )
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                                .testTag("save_settings_button"),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("حفظ الإعدادات", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                }
+
+                // 4. Transparent Android Background & SMS Limitations Card
+                AndroidLimitationsCard()
+            }
+        }
+    }
+}
+
+@Composable
+private fun SimOptionRow(
+    selected: Boolean,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+        },
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RadioButton(selected = selected, onClick = onClick)
+            Spacer(modifier = Modifier.width(8.dp))
+            Column {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}

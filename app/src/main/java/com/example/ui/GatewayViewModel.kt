@@ -1,0 +1,382 @@
+package com.example.ui
+
+import android.Manifest
+import android.app.Application
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.PowerManager
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.OtpGatewayApp
+import com.example.data.local.GatewayConfig
+import com.example.data.local.MessageCounts
+import com.example.data.local.OtpMessageEntity
+import com.example.data.local.OtpStatus
+import com.example.service.GatewayWatchdogJobService
+import com.example.service.OtpGatewayService
+import com.example.sms.SimSlotInfo
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+enum class LogFilter(val labelArabic: String) {
+    ALL("الكل"),
+    SENT("المرسلة"),
+    PENDING("المعلقة"),
+    FAILED("الفاشلة")
+}
+
+data class PermissionStatusState(
+    val hasSendSms: Boolean = false,
+    val hasReadPhoneState: Boolean = false,
+    val hasPostNotifications: Boolean = true,
+    val isBatteryOptimizationIgnored: Boolean = false
+) {
+    val allCoreGranted: Boolean
+        get() = hasSendSms && hasReadPhoneState && hasPostNotifications
+}
+
+data class GatewayUiState(
+    val config: GatewayConfig = GatewayConfig(),
+    val apiKeyMaskedInput: String = "",
+    val hasStoredApiKey: Boolean = false,
+    val counts: MessageCounts = MessageCounts(),
+    val messages: List<OtpMessageEntity> = emptyList(),
+    val filteredMessages: List<OtpMessageEntity> = emptyList(),
+    val selectedFilter: LogFilter = LogFilter.ALL,
+    val searchQuery: String = "",
+    val isServiceRunning: Boolean = false,
+    val isSyncing: Boolean = false,
+    val sims: List<SimSlotInfo> = emptyList(),
+    val permissions: PermissionStatusState = PermissionStatusState(),
+    val isTestingConnection: Boolean = false,
+    val connectionTestMessage: String? = null,
+    val connectionTestSuccess: Boolean? = null,
+    val isSendingTestSms: Boolean = false
+)
+
+class GatewayViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as OtpGatewayApp
+    private val dao = app.database.otpMessageDao()
+    private val preferences = app.preferences
+    private val secretStorage = app.secretStorage
+    private val supabaseClient = app.supabaseClient
+    private val simCardManager = app.simCardManager
+    private val engine = app.engine
+
+    private val _selectedFilter = MutableStateFlow(LogFilter.ALL)
+    private val _searchQuery = MutableStateFlow("")
+    private val _sims = MutableStateFlow<List<SimSlotInfo>>(emptyList())
+    private val _permissions = MutableStateFlow(PermissionStatusState())
+    private val _hasStoredApiKey = MutableStateFlow(secretStorage.hasApiKey())
+    private val _isTestingConnection = MutableStateFlow(false)
+    private val _connectionTestMessage = MutableStateFlow<String?>(null)
+    private val _connectionTestSuccess = MutableStateFlow<Boolean?>(null)
+    private val _isSendingTestSms = MutableStateFlow(false)
+
+    private val _snackbarEvents = MutableSharedFlow<String>()
+    val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
+
+    val uiState: StateFlow<GatewayUiState> = combine(
+        preferences.configFlow,
+        dao.observeCounts(),
+        dao.observeAllMessages(),
+        _selectedFilter,
+        _searchQuery,
+        OtpGatewayService.isRunning,
+        engine.isSyncing,
+        _sims,
+        _permissions,
+        _hasStoredApiKey,
+        _isTestingConnection,
+        _connectionTestMessage,
+        _connectionTestSuccess,
+        _isSendingTestSms
+    ) { values ->
+        val config = values[0] as GatewayConfig
+        val counts = values[1] as MessageCounts
+        @Suppress("UNCHECKED_CAST")
+        val allMessages = values[2] as List<OtpMessageEntity>
+        val filter = values[3] as LogFilter
+        val query = values[4] as String
+        val serviceRunning = values[5] as Boolean
+        val syncing = values[6] as Boolean
+        @Suppress("UNCHECKED_CAST")
+        val simList = values[7] as List<SimSlotInfo>
+        val permState = values[8] as PermissionStatusState
+        val hasApiKey = values[9] as Boolean
+        val testingConn = values[10] as Boolean
+        val connMsg = values[11] as String?
+        val connSuccess = values[12] as Boolean?
+        val sendingTest = values[13] as Boolean
+
+        val filtered = allMessages.filter { msg ->
+            val matchesFilter = when (filter) {
+                LogFilter.ALL -> true
+                LogFilter.SENT -> msg.status == OtpStatus.SENT
+                LogFilter.PENDING -> msg.status == OtpStatus.PENDING ||
+                    msg.status == OtpStatus.SENDING ||
+                    msg.status == OtpStatus.RETRY_WAIT
+                LogFilter.FAILED -> msg.status == OtpStatus.FAILED
+            }
+            val q = query.trim()
+            val matchesQuery = q.isEmpty() ||
+                msg.phoneNormalized.contains(q, ignoreCase = true) ||
+                msg.phoneRaw.contains(q, ignoreCase = true) ||
+                msg.otpCode.contains(q, ignoreCase = true)
+            matchesFilter && matchesQuery
+        }
+
+        GatewayUiState(
+            config = config,
+            hasStoredApiKey = hasApiKey,
+            counts = counts,
+            messages = allMessages,
+            filteredMessages = filtered,
+            selectedFilter = filter,
+            searchQuery = query,
+            isServiceRunning = serviceRunning,
+            isSyncing = syncing,
+            sims = simList,
+            permissions = permState,
+            isTestingConnection = testingConn,
+            connectionTestMessage = connMsg,
+            connectionTestSuccess = connSuccess,
+            isSendingTestSms = sendingTest
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = GatewayUiState()
+    )
+
+    init {
+        refreshEnvironment()
+    }
+
+    fun refreshEnvironment() {
+        val ctx = getApplication<Application>()
+        val hasSms = ContextCompat.checkSelfPermission(
+            ctx, Manifest.permission.SEND_SMS
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasPhone = ContextCompat.checkSelfPermission(
+            ctx, Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasNotif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                ctx, Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val batteryIgnored = pm?.isIgnoringBatteryOptimizations(ctx.packageName) ?: false
+
+        _permissions.value = PermissionStatusState(
+            hasSendSms = hasSms,
+            hasReadPhoneState = hasPhone,
+            hasPostNotifications = hasNotif,
+            isBatteryOptimizationIgnored = batteryIgnored
+        )
+        _sims.value = simCardManager.getActiveSims().sims
+        _hasStoredApiKey.value = secretStorage.hasApiKey()
+    }
+
+    fun getStoredApiKey(): String = secretStorage.getSupabaseApiKey()
+
+    fun toggleGateway() {
+        viewModelScope.launch {
+            refreshEnvironment()
+            val state = uiState.value
+            val willEnable = !state.config.gatewayEnabled
+            if (willEnable) {
+                if (!state.permissions.hasSendSms) {
+                    _snackbarEvents.emit("يجب منح صلاحية إرسال الرسائل (SEND_SMS) لتشغيل البوابة")
+                    return@launch
+                }
+                if (state.config.supabaseUrl.isBlank() || !secretStorage.hasApiKey()) {
+                    _snackbarEvents.emit("يرجى ضبط رابط ومفتاح Supabase في الإعدادات أولاً")
+                    return@launch
+                }
+                preferences.setGatewayEnabled(true)
+                GatewayWatchdogJobService.schedule(app)
+                OtpGatewayService.start(app)
+                _snackbarEvents.emit("تم تشغيل بوابة إرسال رموز التحقق")
+            } else {
+                preferences.setGatewayEnabled(false)
+                GatewayWatchdogJobService.cancel(app)
+                OtpGatewayService.stop(app)
+                _snackbarEvents.emit("تم إيقاف البوابة")
+            }
+        }
+    }
+
+    fun syncNow() {
+        viewModelScope.launch {
+            val state = uiState.value
+            if (state.isServiceRunning) {
+                OtpGatewayService.syncNow(app)
+            } else {
+                val summary = engine.runCycle()
+                val msg = when {
+                    summary.error != null -> summary.error
+                    summary.fetchedCount > 0 || summary.dispatchedCount > 0 ->
+                        "تم جلب ${summary.fetchedCount} طلب وإرسال ${summary.dispatchedCount} رسالة"
+                    else -> "اكتملت المزامنة: لا توجد طلبات معلقة حالياً"
+                }
+                _snackbarEvents.emit(msg)
+            }
+        }
+    }
+
+    fun selectSim(subscriptionId: Int) {
+        viewModelScope.launch {
+            preferences.setSelectedSubscriptionId(subscriptionId)
+            val label = simCardManager.resolveSimLabel(subscriptionId)
+            _snackbarEvents.emit("تم تحديد شريحة الإرسال: $label")
+        }
+    }
+
+    fun saveSettings(
+        supabaseUrl: String,
+        apiKey: String,
+        tableName: String,
+        phoneColumn: String,
+        codeColumn: String,
+        messageColumn: String,
+        statusColumn: String,
+        pollIntervalSeconds: Int,
+        maxRetries: Int,
+        smsTemplate: String,
+        autoStartOnBoot: Boolean
+    ) {
+        viewModelScope.launch {
+            preferences.updateConnectionSettings(
+                supabaseUrl = supabaseUrl,
+                tableName = tableName,
+                phoneColumn = phoneColumn,
+                codeColumn = codeColumn,
+                messageColumn = messageColumn,
+                statusColumn = statusColumn,
+                pollIntervalSeconds = pollIntervalSeconds,
+                maxRetries = maxRetries,
+                smsTemplate = smsTemplate,
+                autoStartOnBoot = autoStartOnBoot
+            )
+            if (apiKey.isNotBlank()) {
+                secretStorage.saveSupabaseApiKey(apiKey)
+            }
+            _hasStoredApiKey.value = secretStorage.hasApiKey()
+            _snackbarEvents.emit("تم حفظ الإعدادات وتشفير مفتاح الاتصال بنجاح")
+        }
+    }
+
+    fun testConnection(
+        supabaseUrl: String,
+        apiKeyInput: String,
+        tableName: String,
+        phoneColumn: String,
+        codeColumn: String,
+        messageColumn: String,
+        statusColumn: String
+    ) {
+        viewModelScope.launch {
+            _isTestingConnection.value = true
+            _connectionTestMessage.value = null
+            _connectionTestSuccess.value = null
+
+            val effectiveKey = apiKeyInput.trim().ifBlank { secretStorage.getSupabaseApiKey() }
+            val tempConfig = uiState.value.config.copy(
+                supabaseUrl = supabaseUrl.trim().trimEnd('/'),
+                tableName = tableName.trim().ifBlank { "otp_requests" },
+                phoneColumn = phoneColumn.trim().ifBlank { "phone" },
+                codeColumn = codeColumn.trim().ifBlank { "otp_code" },
+                messageColumn = messageColumn.trim().ifBlank { "message" },
+                statusColumn = statusColumn.trim().ifBlank { "status" }
+            )
+
+            val result = supabaseClient.testConnection(tempConfig, effectiveKey)
+            _isTestingConnection.value = false
+            if (result.isSuccess) {
+                _connectionTestSuccess.value = true
+                _connectionTestMessage.value = result.getOrNull()
+            } else {
+                _connectionTestSuccess.value = false
+                _connectionTestMessage.value = result.exceptionOrNull()?.message
+                    ?: "تعذر الاتصال بخادم Supabase"
+            }
+        }
+    }
+
+    fun sendRealTestSms(rawPhone: String, code: String) {
+        viewModelScope.launch {
+            _isSendingTestSms.value = true
+            val result = engine.sendTestSms(rawPhone, code)
+            _isSendingTestSms.value = false
+            if (result.isSuccess) {
+                _snackbarEvents.emit(result.getOrNull() ?: "تم تسليم الرسالة للشريحة")
+            } else {
+                _snackbarEvents.emit(result.exceptionOrNull()?.message ?: "فشل إرسال الرسالة التجريبية")
+            }
+        }
+    }
+
+    fun retryMessage(id: String) {
+        viewModelScope.launch {
+            engine.retryMessage(id)
+            engine.runCycle()
+            _snackbarEvents.emit("تمت إعادة جدولة الرسالة للإرسال")
+        }
+    }
+
+    fun deleteMessage(id: String) {
+        viewModelScope.launch {
+            dao.deleteById(id)
+        }
+    }
+
+    fun clearSentLogs() {
+        viewModelScope.launch {
+            dao.clearSentLogs()
+            _snackbarEvents.emit("تم مسح سجل الرسائل المرسلة")
+        }
+    }
+
+    fun setFilter(filter: LogFilter) {
+        _selectedFilter.value = filter
+    }
+
+    fun setSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
+
+    companion object {
+        val SUPABASE_SQL_SCHEMA = """
+            CREATE TABLE IF NOT EXISTS public.otp_requests (
+              id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+              phone text NOT NULL,
+              otp_code text NOT NULL,
+              message text,
+              status text NOT NULL DEFAULT 'pending',
+              retry_count integer NOT NULL DEFAULT 0,
+              error_message text,
+              gateway_id text,
+              sim_info text,
+              created_at timestamptz NOT NULL DEFAULT now(),
+              sent_at timestamptz
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_otp_requests_status_created
+              ON public.otp_requests (status, created_at ASC);
+        """.trimIndent()
+    }
+}
