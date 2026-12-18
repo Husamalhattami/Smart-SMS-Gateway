@@ -136,7 +136,7 @@ fun SubscribersScreen(
                                     SimpleDateFormat("hh:mm a", Locale("ar")).format(Date(state.lastFetchedAt))
                                 }
                                 Text(
-                                    text = "آخر جلب من Supabase: $t",
+                                    text = "آخر جلب ($t): ${state.profilesCount} ملف • ${state.subscriptionsCount} اشتراك • ${state.plansCount} باقة",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -223,6 +223,33 @@ fun SubscribersScreen(
                                     modifier = Modifier.height(48.dp)
                                 ) {
                                     Text("الربط الآن")
+                                }
+                            }
+                        }
+                    } else if (state.lastFetchedAt > 0L && !state.crossDeviceCoordinatorReady) {
+                        Surface(
+                            color = AmberWarning.copy(alpha = 0.09f),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.3f))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "منع التكرار وحظر التسويق يعملان محلياً. لمزامنتهما عبر أكثر من جهاز، أنشئ جداول التنسيق الاختيارية من الإعدادات.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = onOpenSettings,
+                                    modifier = Modifier.height(48.dp)
+                                ) {
+                                    Text("مخطط SQL")
                                 }
                             }
                         }
@@ -553,13 +580,15 @@ private fun SubscriberCard(
         SubscriptionStatus.ACTIVE -> EmeraldVibrant to "نشط"
         SubscriptionStatus.EXPIRING_SOON -> AmberWarning to "قريب الانتهاء"
         SubscriptionStatus.EXPIRED -> CrimsonError to "منتهي"
+        SubscriptionStatus.NO_SUBSCRIPTION -> Color(0xFF64748B) to "بدون اشتراك"
     }
 
-    val daysBadgeText = when (val d = subscriber.daysRemaining) {
-        null -> "المدة غير محددة"
-        0 -> "ينتهي اليوم"
-        in 1..Int.MAX_VALUE -> "متبقي $d يوم"
-        else -> "منتهي منذ ${-d} يوم"
+    val daysBadgeText = when {
+        subscriber.status == SubscriptionStatus.NO_SUBSCRIPTION -> "لا يوجد اشتراك فعّال"
+        subscriber.daysRemaining == null -> "المدة غير محددة"
+        subscriber.daysRemaining == 0 -> "ينتهي اليوم"
+        subscriber.daysRemaining > 0 -> "متبقي ${subscriber.daysRemaining} يوم"
+        else -> "منتهي منذ ${-subscriber.daysRemaining} يوم"
     }
 
     Card(
@@ -666,9 +695,17 @@ private fun SubscriberCard(
                 )
             }
 
-            if (subscriber.isOptedOut) {
+            if (subscriber.subscriptionCount > 1) {
+                Text(
+                    text = "تم اختيار أفضل اشتراك من أصل ${subscriber.subscriptionCount} اشتراكات لهذا الحساب",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            subscriber.smsBlockReason?.let { blockReason ->
                 Surface(
-                    color = AmberWarning.copy(alpha = 0.12f),
+                    color = (if (subscriber.isOptedOut) AmberWarning else CrimsonError).copy(alpha = 0.12f),
                     shape = RoundedCornerShape(8.dp)
                 ) {
                     Row(
@@ -679,15 +716,15 @@ private fun SubscriberCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Icon(
-                            Icons.Default.NotificationsOff,
+                            imageVector = if (subscriber.isOptedOut) Icons.Default.NotificationsOff else Icons.Default.ErrorOutline,
                             contentDescription = null,
-                            tint = AmberWarning,
+                            tint = if (subscriber.isOptedOut) AmberWarning else CrimsonError,
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "هذا المشترك ألغى استقبال الرسائل التسويقية",
+                            text = blockReason,
                             style = MaterialTheme.typography.bodySmall,
-                            color = AmberWarning
+                            color = if (subscriber.isOptedOut) AmberWarning else CrimsonError
                         )
                     }
                 }
@@ -700,6 +737,7 @@ private fun SubscriberCard(
             ) {
                 OutlinedButton(
                     onClick = onToggleOptOut,
+                    enabled = subscriber.hasValidPhone,
                     modifier = Modifier.height(48.dp),
                     shape = RoundedCornerShape(12.dp)
                 ) {
@@ -713,7 +751,7 @@ private fun SubscriberCard(
 
                 Button(
                     onClick = onSendRenewalClick,
-                    enabled = subscriber.phoneNormalized != null && !subscriber.isOptedOut,
+                    enabled = subscriber.canReceiveSms,
                     modifier = Modifier
                         .height(48.dp)
                         .testTag("send_renewal_button_${subscriber.id}"),

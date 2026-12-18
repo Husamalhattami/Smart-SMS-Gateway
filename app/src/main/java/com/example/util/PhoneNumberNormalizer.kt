@@ -15,12 +15,23 @@ object PhoneNumberNormalizer {
     )
 
     fun normalize(rawInput: String): PhoneNormalizationResult {
-        if (rawInput.isBlank()) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) {
             return PhoneNormalizationResult.Invalid("رقم الهاتف فارغ")
         }
 
-        val asciiBuilder = StringBuilder(rawInput.length)
-        for (ch in rawInput.trim()) {
+        // Never treat an email address as a phone number
+        if (trimmed.contains('@')) {
+            return PhoneNormalizationResult.Invalid("لا يمكن استخدام البريد الإلكتروني كرقم هاتف")
+        }
+
+        // Reject values that contain alphabetic letters (e.g. usernames or malformed emails)
+        if (trimmed.any { it.isLetter() && it !in arabicIndicDigits }) {
+            return PhoneNormalizationResult.Invalid("رقم الهاتف يحتوي على أحرف غير صالحة")
+        }
+
+        val asciiBuilder = StringBuilder(trimmed.length)
+        for (ch in trimmed) {
             val mapped = arabicIndicDigits[ch] ?: ch
             if (mapped.isDigit() || mapped == '+') {
                 asciiBuilder.append(mapped)

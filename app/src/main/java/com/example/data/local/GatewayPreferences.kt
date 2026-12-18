@@ -34,18 +34,30 @@ data class GatewayConfig(
     val deviceId: String = "",
     val lastSyncAt: Long = 0L,
     val lastSyncError: String? = null,
-    // Subscribers read-only mapping for «حساب العامل الذكي»
-    val subscribersTableName: String = "subscribers",
-    val subNameColumn: String = "full_name",
-    val subPhoneColumn: String = "phone",
-    val subPlanColumn: String = "plan_name",
-    val subStartDateColumn: String = "subscription_start",
-    val subEndDateColumn: String = "subscription_end",
-    val subOptOutColumn: String = "marketing_opt_out",
-    val subSelectQuery: String = "*",
+    // Subscribers read-only mapping for «حساب العامل الذكي» actual 3 tables
+    val profilesTableName: String = DEFAULT_PROFILES_TABLE,
+    val subscriptionsTableName: String = DEFAULT_SUBSCRIPTIONS_TABLE,
+    val plansTableName: String = DEFAULT_PLANS_TABLE,
+    val subNameColumn: String = DEFAULT_NAME_COLUMN,
+    val subPhoneColumn: String = DEFAULT_PHONE_COLUMN,
+    val subPlanColumn: String = DEFAULT_PLAN_NAME_COLUMN,
+    val subStartDateColumn: String = DEFAULT_START_DATE_COLUMN,
+    val subEndDateColumn: String = DEFAULT_END_DATE_COLUMN,
+    val subStatusColumn: String = DEFAULT_STATUS_COLUMN,
+    val subOptOutColumn: String = DEFAULT_OPT_OUT_COLUMN,
     val renewalTemplate: String = DEFAULT_RENEWAL_TEMPLATE
 ) {
     companion object {
+        const val DEFAULT_PROFILES_TABLE = "profiles"
+        const val DEFAULT_SUBSCRIPTIONS_TABLE = "subscriptions"
+        const val DEFAULT_PLANS_TABLE = "subscription_plans"
+        const val DEFAULT_NAME_COLUMN = "display_name"
+        const val DEFAULT_PHONE_COLUMN = "phone"
+        const val DEFAULT_PLAN_NAME_COLUMN = "name"
+        const val DEFAULT_START_DATE_COLUMN = "starts_at"
+        const val DEFAULT_END_DATE_COLUMN = "ends_at"
+        const val DEFAULT_STATUS_COLUMN = "status"
+        const val DEFAULT_OPT_OUT_COLUMN = "marketing_opt_out"
         const val DEFAULT_RENEWAL_TEMPLATE =
             "مرحبًا بك 🌟\nنود إشعارك بأن باقتك الحالية في تطبيق حساب العامل الذكي قاربت على الانتهاء.\nيرجى تجديد باقتك قبل انتهاء صلاحيتها لضمان استمرار الاستفادة من خدمات التطبيق دون انقطاع.\nشكرًا لثقتك بنا ❤️"
     }
@@ -70,18 +82,71 @@ class GatewayPreferences(private val context: Context) {
         val LAST_SYNC_AT = longPreferencesKey("last_sync_at")
         val LAST_SYNC_ERROR = stringPreferencesKey("last_sync_error")
 
-        val SUBSCRIBERS_TABLE = stringPreferencesKey("subscribers_table")
+        val PROFILES_TABLE = stringPreferencesKey("profiles_table")
+        val SUBSCRIPTIONS_TABLE = stringPreferencesKey("subscriptions_table")
+        val PLANS_TABLE = stringPreferencesKey("plans_table")
         val SUB_NAME_COL = stringPreferencesKey("sub_name_col")
         val SUB_PHONE_COL = stringPreferencesKey("sub_phone_col")
         val SUB_PLAN_COL = stringPreferencesKey("sub_plan_col")
         val SUB_START_COL = stringPreferencesKey("sub_start_col")
         val SUB_END_COL = stringPreferencesKey("sub_end_col")
+        val SUB_STATUS_COL = stringPreferencesKey("sub_status_col")
         val SUB_OPTOUT_COL = stringPreferencesKey("sub_optout_col")
-        val SUB_SELECT_QUERY = stringPreferencesKey("sub_select_query")
         val RENEWAL_TEMPLATE = stringPreferencesKey("renewal_template")
+
+        // Legacy keys kept only to auto-migrate away from old "subscribers" table
+        val LEGACY_SUBSCRIBERS_TABLE = stringPreferencesKey("subscribers_table")
     }
 
     val configFlow: Flow<GatewayConfig> = context.gatewayDataStore.data.map { prefs ->
+        val savedProfiles = prefs[Keys.PROFILES_TABLE]?.trim().orEmpty()
+        val migratedProfiles = when {
+            savedProfiles.isBlank() || savedProfiles.equals("subscribers", ignoreCase = true) ->
+                GatewayConfig.DEFAULT_PROFILES_TABLE
+            else -> savedProfiles
+        }
+
+        val savedSubscriptions = prefs[Keys.SUBSCRIPTIONS_TABLE]?.trim().orEmpty()
+        val migratedSubscriptions = when {
+            savedSubscriptions.isBlank() || savedSubscriptions.equals("subscribers", ignoreCase = true) ->
+                GatewayConfig.DEFAULT_SUBSCRIPTIONS_TABLE
+            else -> savedSubscriptions
+        }
+
+        val savedPlans = prefs[Keys.PLANS_TABLE]?.trim().orEmpty()
+        val migratedPlans = when {
+            savedPlans.isBlank() -> GatewayConfig.DEFAULT_PLANS_TABLE
+            else -> savedPlans
+        }
+
+        val savedNameCol = prefs[Keys.SUB_NAME_COL]?.trim().orEmpty()
+        val migratedNameCol = when {
+            savedNameCol.isBlank() || savedNameCol == "full_name" ->
+                GatewayConfig.DEFAULT_NAME_COLUMN
+            else -> savedNameCol
+        }
+
+        val savedPlanCol = prefs[Keys.SUB_PLAN_COL]?.trim().orEmpty()
+        val migratedPlanCol = when {
+            savedPlanCol.isBlank() || savedPlanCol == "plan_name" ->
+                GatewayConfig.DEFAULT_PLAN_NAME_COLUMN
+            else -> savedPlanCol
+        }
+
+        val savedStartCol = prefs[Keys.SUB_START_COL]?.trim().orEmpty()
+        val migratedStartCol = when {
+            savedStartCol.isBlank() || savedStartCol == "subscription_start" ->
+                GatewayConfig.DEFAULT_START_DATE_COLUMN
+            else -> savedStartCol
+        }
+
+        val savedEndCol = prefs[Keys.SUB_END_COL]?.trim().orEmpty()
+        val migratedEndCol = when {
+            savedEndCol.isBlank() || savedEndCol == "subscription_end" ->
+                GatewayConfig.DEFAULT_END_DATE_COLUMN
+            else -> savedEndCol
+        }
+
         GatewayConfig(
             supabaseUrl = prefs[Keys.SUPABASE_URL].orEmpty(),
             tableName = prefs[Keys.TABLE_NAME]?.ifBlank { "otp_requests" } ?: "otp_requests",
@@ -100,14 +165,19 @@ class GatewayPreferences(private val context: Context) {
             deviceId = prefs[Keys.DEVICE_ID].orEmpty(),
             lastSyncAt = prefs[Keys.LAST_SYNC_AT] ?: 0L,
             lastSyncError = prefs[Keys.LAST_SYNC_ERROR],
-            subscribersTableName = prefs[Keys.SUBSCRIBERS_TABLE]?.ifBlank { "subscribers" } ?: "subscribers",
-            subNameColumn = prefs[Keys.SUB_NAME_COL]?.ifBlank { "full_name" } ?: "full_name",
-            subPhoneColumn = prefs[Keys.SUB_PHONE_COL]?.ifBlank { "phone" } ?: "phone",
-            subPlanColumn = prefs[Keys.SUB_PLAN_COL]?.ifBlank { "plan_name" } ?: "plan_name",
-            subStartDateColumn = prefs[Keys.SUB_START_COL]?.ifBlank { "subscription_start" } ?: "subscription_start",
-            subEndDateColumn = prefs[Keys.SUB_END_COL]?.ifBlank { "subscription_end" } ?: "subscription_end",
-            subOptOutColumn = prefs[Keys.SUB_OPTOUT_COL]?.ifBlank { "marketing_opt_out" } ?: "marketing_opt_out",
-            subSelectQuery = prefs[Keys.SUB_SELECT_QUERY]?.ifBlank { "*" } ?: "*",
+            profilesTableName = migratedProfiles,
+            subscriptionsTableName = migratedSubscriptions,
+            plansTableName = migratedPlans,
+            subNameColumn = migratedNameCol,
+            subPhoneColumn = prefs[Keys.SUB_PHONE_COL]?.ifBlank { GatewayConfig.DEFAULT_PHONE_COLUMN }
+                ?: GatewayConfig.DEFAULT_PHONE_COLUMN,
+            subPlanColumn = migratedPlanCol,
+            subStartDateColumn = migratedStartCol,
+            subEndDateColumn = migratedEndCol,
+            subStatusColumn = prefs[Keys.SUB_STATUS_COL]?.ifBlank { GatewayConfig.DEFAULT_STATUS_COLUMN }
+                ?: GatewayConfig.DEFAULT_STATUS_COLUMN,
+            subOptOutColumn = prefs[Keys.SUB_OPTOUT_COL]?.ifBlank { GatewayConfig.DEFAULT_OPT_OUT_COLUMN }
+                ?: GatewayConfig.DEFAULT_OPT_OUT_COLUMN,
             renewalTemplate = prefs[Keys.RENEWAL_TEMPLATE]?.ifBlank {
                 GatewayConfig.DEFAULT_RENEWAL_TEMPLATE
             } ?: GatewayConfig.DEFAULT_RENEWAL_TEMPLATE
@@ -149,28 +219,41 @@ class GatewayPreferences(private val context: Context) {
     }
 
     suspend fun updateSubscribersSettings(
-        subscribersTableName: String,
+        profilesTableName: String,
+        subscriptionsTableName: String,
+        plansTableName: String,
         nameColumn: String,
         phoneColumn: String,
         planColumn: String,
         startDateColumn: String,
         endDateColumn: String,
+        statusColumn: String,
         optOutColumn: String,
-        selectQuery: String,
         renewalTemplate: String
     ) {
         context.gatewayDataStore.edit { prefs ->
-            prefs[Keys.SUBSCRIBERS_TABLE] = subscribersTableName.trim().ifBlank { "subscribers" }
-            prefs[Keys.SUB_NAME_COL] = nameColumn.trim().ifBlank { "full_name" }
-            prefs[Keys.SUB_PHONE_COL] = phoneColumn.trim().ifBlank { "phone" }
-            prefs[Keys.SUB_PLAN_COL] = planColumn.trim().ifBlank { "plan_name" }
-            prefs[Keys.SUB_START_COL] = startDateColumn.trim().ifBlank { "subscription_start" }
-            prefs[Keys.SUB_END_COL] = endDateColumn.trim().ifBlank { "subscription_end" }
-            prefs[Keys.SUB_OPTOUT_COL] = optOutColumn.trim().ifBlank { "marketing_opt_out" }
-            prefs[Keys.SUB_SELECT_QUERY] = selectQuery.trim().ifBlank { "*" }
+            val cleanProfiles = profilesTableName.trim()
+            prefs[Keys.PROFILES_TABLE] = if (cleanProfiles.isBlank() || cleanProfiles.equals("subscribers", true)) {
+                GatewayConfig.DEFAULT_PROFILES_TABLE
+            } else cleanProfiles
+
+            val cleanSubs = subscriptionsTableName.trim()
+            prefs[Keys.SUBSCRIPTIONS_TABLE] = if (cleanSubs.isBlank() || cleanSubs.equals("subscribers", true)) {
+                GatewayConfig.DEFAULT_SUBSCRIPTIONS_TABLE
+            } else cleanSubs
+
+            prefs[Keys.PLANS_TABLE] = plansTableName.trim().ifBlank { GatewayConfig.DEFAULT_PLANS_TABLE }
+            prefs[Keys.SUB_NAME_COL] = nameColumn.trim().ifBlank { GatewayConfig.DEFAULT_NAME_COLUMN }
+            prefs[Keys.SUB_PHONE_COL] = phoneColumn.trim().ifBlank { GatewayConfig.DEFAULT_PHONE_COLUMN }
+            prefs[Keys.SUB_PLAN_COL] = planColumn.trim().ifBlank { GatewayConfig.DEFAULT_PLAN_NAME_COLUMN }
+            prefs[Keys.SUB_START_COL] = startDateColumn.trim().ifBlank { GatewayConfig.DEFAULT_START_DATE_COLUMN }
+            prefs[Keys.SUB_END_COL] = endDateColumn.trim().ifBlank { GatewayConfig.DEFAULT_END_DATE_COLUMN }
+            prefs[Keys.SUB_STATUS_COL] = statusColumn.trim().ifBlank { GatewayConfig.DEFAULT_STATUS_COLUMN }
+            prefs[Keys.SUB_OPTOUT_COL] = optOutColumn.trim().ifBlank { GatewayConfig.DEFAULT_OPT_OUT_COLUMN }
             prefs[Keys.RENEWAL_TEMPLATE] = renewalTemplate.trim().ifBlank {
                 GatewayConfig.DEFAULT_RENEWAL_TEMPLATE
             }
+            prefs.remove(Keys.LEGACY_SUBSCRIBERS_TABLE)
         }
     }
 

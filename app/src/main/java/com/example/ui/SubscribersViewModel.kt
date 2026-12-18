@@ -32,7 +32,8 @@ enum class SubscriberStatusFilter(val labelArabic: String) {
     ALL("الكل"),
     ACTIVE("نشط"),
     EXPIRING_SOON("قريب الانتهاء"),
-    EXPIRED("منتهي")
+    EXPIRED("منتهي"),
+    NO_SUBSCRIPTION("بدون اشتراك")
 }
 
 enum class ExpiryWindowFilter(val labelArabic: String, val maxDays: Int?) {
@@ -71,6 +72,10 @@ data class SubscribersUiState(
     val isLoadingSubscribers: Boolean = false,
     val subscribersError: String? = null,
     val lastFetchedAt: Long = 0L,
+    val profilesCount: Int = 0,
+    val subscriptionsCount: Int = 0,
+    val plansCount: Int = 0,
+    val crossDeviceCoordinatorReady: Boolean = false,
     val campaigns: List<CampaignSummaryRow> = emptyList(),
     val marketingLogs: List<OtpMessageEntity> = emptyList(),
     val selectedCampaignId: String? = null,
@@ -93,6 +98,7 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
     private val optOutDao = app.database.optOutDao()
 
     private val _rawSubscribers = MutableStateFlow<List<SubscriberInfo>>(emptyList())
+    private val _remoteOptOutPhones = MutableStateFlow<Set<String>>(emptySet())
     private val _statusFilter = MutableStateFlow(SubscriberStatusFilter.ALL)
     private val _expiryWindowFilter = MutableStateFlow(ExpiryWindowFilter.ANY)
     private val _searchQuery = MutableStateFlow("")
@@ -100,6 +106,8 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
     private val _isLoadingSubscribers = MutableStateFlow(false)
     private val _subscribersError = MutableStateFlow<String?>(null)
     private val _lastFetchedAt = MutableStateFlow(0L)
+    private val _joinCounts = MutableStateFlow(Triple(0, 0, 0)) // profiles, subscriptions, plans
+    private val _crossDeviceReady = MutableStateFlow(false)
     private val _selectedCampaignId = MutableStateFlow<String?>(null)
     private val _isSending = MutableStateFlow(false)
     private val _sims = MutableStateFlow<List<SimSlotInfo>>(emptyList())
@@ -115,16 +123,26 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
         val config: GatewayConfig,
         val rawSubs: List<SubscriberInfo>,
         val optOuts: List<OptOutEntity>,
+        val remoteOptOuts: Set<String>,
         val statusFilter: SubscriberStatusFilter,
         val windowFilter: ExpiryWindowFilter,
         val query: String,
         val selectedIds: Set<String>
     )
 
+    private data class FetchMeta(
+        val loading: Boolean,
+        val error: String?,
+        val fetchedAt: Long,
+        val counts: Triple<Int, Int, Int>,
+        val coordinatorReady: Boolean
+    )
+
     private val coreFlow = combine(
         preferences.configFlow,
         _rawSubscribers,
         optOutDao.observeAll(),
+        _remoteOptOutPhones,
         _statusFilter,
         _expiryWindowFilter,
         _searchQuery,
@@ -135,18 +153,27 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
             config = values[0] as GatewayConfig,
             rawSubs = values[1] as List<SubscriberInfo>,
             optOuts = values[2] as List<OptOutEntity>,
-            statusFilter = values[3] as SubscriberStatusFilter,
-            windowFilter = values[4] as ExpiryWindowFilter,
-            query = values[5] as String,
-            selectedIds = values[6] as Set<String>
+            remoteOptOuts = values[3] as Set<String>,
+            statusFilter = values[4] as SubscriberStatusFilter,
+            windowFilter = values[5] as ExpiryWindowFilter,
+            query = values[6] as String,
+            selectedIds = values[7] as Set<String>
         )
+    }
+
+    private val fetchMetaFlow = combine(
+        _isLoadingSubscribers,
+        _subscribersError,
+        _lastFetchedAt,
+        _joinCounts,
+        _crossDeviceReady
+    ) { loading, error, fetchedAt, counts, ready ->
+        FetchMeta(loading, error, fetchedAt, counts, ready)
     }
 
     val uiState: StateFlow<SubscribersUiState> = combine(
         coreFlow,
-        _isLoadingSubscribers,
-        _subscribersError,
-        _lastFetchedAt,
+        fetchMetaFlow,
         campaignDao.observeCampaignSummaries(),
         otpDao.observeMarketingAndRenewalMessages(),
         _selectedCampaignId,
@@ -155,31 +182,32 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
         _sims
     ) { values ->
         val core = values[0] as CoreInputs
-        val loading = values[1] as Boolean
-        val error = values[2] as String?
-        val fetchedAt = values[3] as Long
+        val meta = values[1] as FetchMeta
         @Suppress("UNCHECKED_CAST")
-        val campaigns = values[4] as List<CampaignSummaryRow>
+        val campaigns = values[2] as List<CampaignSummaryRow>
         @Suppress("UNCHECKED_CAST")
-        val marketingLogs = values[5] as List<OtpMessageEntity>
-        val selectedCampId = values[6] as String?
+        val marketingLogs = values[3] as List<OtpMessageEntity>
+        val selectedCampId = values[4] as String?
         @Suppress("UNCHECKED_CAST")
-        val selectedCampLogs = values[7] as List<OtpMessageEntity>
-        val sending = values[8] as Boolean
+        val selectedCampLogs = values[5] as List<OtpMessageEntity>
+        val sending = values[6] as Boolean
         @Suppress("UNCHECKED_CAST")
-        val sims = values[9] as List<SimSlotInfo>
+        val sims = values[7] as List<SimSlotInfo>
 
         val localOptOutPhones = core.optOuts.map { it.phoneNormalized }.toSet()
         val enrichedSubs = core.rawSubs.map { sub ->
-            val opted = sub.phoneNormalized != null && sub.phoneNormalized in localOptOutPhones
-            sub.copy(localOptOut = opted)
+            val phone = sub.phoneNormalized
+            val localOpted = phone != null && phone in localOptOutPhones
+            val remoteOpted = sub.remoteOptOut || (phone != null && phone in core.remoteOptOuts)
+            sub.copy(localOptOut = localOpted, remoteOptOut = remoteOpted)
         }
 
         val stats = SubscriberStats(
             total = enrichedSubs.size,
             active = enrichedSubs.count { it.status == SubscriptionStatus.ACTIVE },
             expiringSoon = enrichedSubs.count { it.status == SubscriptionStatus.EXPIRING_SOON },
-            expired = enrichedSubs.count { it.status == SubscriptionStatus.EXPIRED }
+            expired = enrichedSubs.count { it.status == SubscriptionStatus.EXPIRED },
+            noSubscription = enrichedSubs.count { it.status == SubscriptionStatus.NO_SUBSCRIPTION }
         )
 
         val filtered = filterSubscribers(
@@ -200,9 +228,13 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
             expiryWindowFilter = core.windowFilter,
             searchQuery = core.query,
             selectedIds = core.selectedIds,
-            isLoadingSubscribers = loading,
-            subscribersError = error,
-            lastFetchedAt = fetchedAt,
+            isLoadingSubscribers = meta.loading,
+            subscribersError = meta.error,
+            lastFetchedAt = meta.fetchedAt,
+            profilesCount = meta.counts.first,
+            subscriptionsCount = meta.counts.second,
+            plansCount = meta.counts.third,
+            crossDeviceCoordinatorReady = meta.coordinatorReady,
             campaigns = campaigns,
             marketingLogs = marketingLogs,
             selectedCampaignId = selectedCampId,
@@ -242,11 +274,31 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
             _isLoadingSubscribers.value = false
 
             if (result.isSuccess) {
-                val list = result.getOrNull().orEmpty()
-                _rawSubscribers.value = list
+                val data = result.getOrThrow()
+                _rawSubscribers.value = data.subscribers
+                _remoteOptOutPhones.value = data.remoteOptOuts
+                _joinCounts.value = Triple(data.profilesCount, data.subscriptionsCount, data.plansCount)
+                _crossDeviceReady.value = data.crossDeviceCoordinatorReady
                 _lastFetchedAt.value = System.currentTimeMillis()
+
+                // Mirror remote opt-outs locally so offline checks also respect them
+                for (sub in data.subscribers) {
+                    val phone = sub.phoneNormalized ?: continue
+                    if (phone in data.remoteOptOuts) {
+                        optOutDao.upsert(
+                            OptOutEntity(
+                                phoneNormalized = phone,
+                                subscriberName = sub.name,
+                                reason = "متزامن من جدول sms_opt_outs في Supabase"
+                            )
+                        )
+                    }
+                }
+
                 if (!silentIfUnconfigured) {
-                    _snackbarEvents.emit("تم تحديث بيانات ${list.size} مشترك من Supabase")
+                    _snackbarEvents.emit(
+                        "تم تحديث ${data.subscribers.size} مشترك (ملفات: ${data.profilesCount} • اشتراكات: ${data.subscriptionsCount} • باقات: ${data.plansCount})"
+                    )
                 }
             } else {
                 _subscribersError.value = result.exceptionOrNull()?.message
@@ -274,7 +326,10 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun selectAllVisible() {
-        val visibleIds = uiState.value.filteredSubscribers.map { it.id }.toSet()
+        val visibleIds = uiState.value.filteredSubscribers
+            .filter { it.canReceiveSms }
+            .map { it.id }
+            .toSet()
         _selectedIds.value = visibleIds
     }
 
@@ -289,22 +344,49 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
                 _snackbarEvents.emit("لا يمكن تسجيل طلب عدم الإرسال: رقم الهاتف غير صالح")
                 return@launch
             }
-            if (subscriber.remoteOptOut) {
-                _snackbarEvents.emit("المشترك أوقف الرسائل التسويقية من قاعدة البيانات مباشرة")
-                return@launch
-            }
-            if (subscriber.localOptOut) {
+            val config = preferences.configFlow.first()
+            val apiKey = secretStorage.getSupabaseApiKey()
+            val currentlyOptedOut = subscriber.localOptOut || phone in _remoteOptOutPhones.value
+
+            if (currentlyOptedOut) {
                 optOutDao.remove(phone)
-                _snackbarEvents.emit("تمت إعادة تفعيل استقبال الرسائل لـ ${subscriber.name}")
+                _remoteOptOutPhones.value = _remoteOptOutPhones.value - phone
+                val remoteSync = supabaseClient.syncRemoteOptOut(
+                    config = config,
+                    apiKey = apiKey,
+                    phoneNormalized = phone,
+                    subscriberName = subscriber.name,
+                    reason = null,
+                    optedOut = false
+                )
+                val suffix = when {
+                    remoteSync.getOrNull() == true -> " (وتمت المزامنة عبر الأجهزة)"
+                    else -> " (محلياً فقط؛ يمكنك إنشاء جدول sms_opt_outs للمزامنة)"
+                }
+                _snackbarEvents.emit("تمت إعادة تفعيل استقبال الرسائل لـ ${subscriber.name}$suffix")
             } else {
+                val reason = "طلب المشترك عدم استقبال الرسائل التسويقية"
                 optOutDao.upsert(
                     OptOutEntity(
                         phoneNormalized = phone,
                         subscriberName = subscriber.name,
-                        reason = "طلب المشترك عدم استقبال الرسائل التسويقية"
+                        reason = reason
                     )
                 )
-                _snackbarEvents.emit("تم حظر الرسائل التسويقية لـ ${subscriber.name} احتراماً لطلبه")
+                val remoteSync = supabaseClient.syncRemoteOptOut(
+                    config = config,
+                    apiKey = apiKey,
+                    phoneNormalized = phone,
+                    subscriberName = subscriber.name,
+                    reason = reason,
+                    optedOut = true
+                )
+                if (remoteSync.getOrNull() == true) {
+                    _remoteOptOutPhones.value = _remoteOptOutPhones.value + phone
+                    _snackbarEvents.emit("تم حظر الرسائل التسويقية لـ ${subscriber.name} ومزامنة الحظر عبر الأجهزة")
+                } else {
+                    _snackbarEvents.emit("تم حظر الرسائل التسويقية لـ ${subscriber.name} محلياً")
+                }
             }
         }
     }
@@ -341,7 +423,8 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
         messageBody: String,
         audience: CampaignAudience,
         customSelectedIds: Set<String> = emptySet(),
-        clearSubsSelectionAfter: Boolean = false
+        clearSubsSelectionAfter: Boolean = false,
+        customCampaignKey: String? = null
     ) {
         viewModelScope.launch {
             val state = uiState.value
@@ -358,7 +441,8 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
                 messageTemplate = messageBody,
                 targetAudienceLabel = audience.labelArabic,
                 subscribers = targets,
-                respectOptOut = true
+                respectOptOut = true,
+                customCampaignKey = customCampaignKey
             )
             _isSending.value = false
 
@@ -371,10 +455,15 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
                     OtpGatewayService.syncNow(app)
                 }
                 val skippedText = if (summary.skippedOptOutCount > 0) {
-                    " (تم استبعاد ${summary.skippedOptOutCount} لطلبهم عدم الاستقبال)"
+                    " (استبعاد ${summary.skippedOptOutCount} ألغوا الاستقبال)"
                 } else ""
+                val lockNote = if (summary.usedCrossDeviceLock) {
+                    " • مؤمّن عبر الأجهزة"
+                } else {
+                    " • منع التكرار محلي"
+                }
                 _snackbarEvents.emit(
-                    "بدأت الحملة لـ ${summary.queuedCount} مستلم$skippedText"
+                    "بدأت الحملة لـ ${summary.queuedCount} مستلم$skippedText$lockNote"
                 )
             } else {
                 _snackbarEvents.emit(res.exceptionOrNull()?.message ?: "تعذر إطلاق الحملة")
@@ -399,29 +488,33 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun saveSubscriberSettings(
-        subscribersTableName: String,
+        profilesTableName: String,
+        subscriptionsTableName: String,
+        plansTableName: String,
         nameColumn: String,
         phoneColumn: String,
         planColumn: String,
         startDateColumn: String,
         endDateColumn: String,
+        statusColumn: String,
         optOutColumn: String,
-        selectQuery: String,
         renewalTemplate: String
     ) {
         viewModelScope.launch {
             preferences.updateSubscribersSettings(
-                subscribersTableName = subscribersTableName,
+                profilesTableName = profilesTableName,
+                subscriptionsTableName = subscriptionsTableName,
+                plansTableName = plansTableName,
                 nameColumn = nameColumn,
                 phoneColumn = phoneColumn,
                 planColumn = planColumn,
                 startDateColumn = startDateColumn,
                 endDateColumn = endDateColumn,
+                statusColumn = statusColumn,
                 optOutColumn = optOutColumn,
-                selectQuery = selectQuery,
                 renewalTemplate = renewalTemplate
             )
-            _snackbarEvents.emit("تم حفظ إعدادات ربط المشتركين")
+            _snackbarEvents.emit("تم حفظ إعدادات ربط جداول المشتركين")
             refreshSubscribers(silentIfUnconfigured = false)
         }
     }
@@ -440,13 +533,14 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
                     SubscriberStatusFilter.ACTIVE -> sub.status == SubscriptionStatus.ACTIVE
                     SubscriberStatusFilter.EXPIRING_SOON -> sub.status == SubscriptionStatus.EXPIRING_SOON
                     SubscriberStatusFilter.EXPIRED -> sub.status == SubscriptionStatus.EXPIRED
+                    SubscriberStatusFilter.NO_SUBSCRIPTION -> sub.status == SubscriptionStatus.NO_SUBSCRIPTION
                 }
                 val maxDays = windowFilter.maxDays
                 val matchesWindow = if (maxDays == null) {
                     true
                 } else {
                     val d = sub.daysRemaining
-                    d != null && d in 0..maxDays
+                    d != null && d in 0..maxDays && sub.status != SubscriptionStatus.NO_SUBSCRIPTION
                 }
                 val matchesQuery = q.isEmpty() ||
                     sub.name.contains(q, ignoreCase = true) ||
@@ -483,8 +577,11 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
             var optedOut = 0
             var invalidOrDup = 0
             for (sub in matching) {
-                val phone = sub.phoneNormalized
-                if (phone == null) {
+                if (!sub.isPhoneConfirmedForSms) {
+                    invalidOrDup++
+                    continue
+                }
+                val phone = sub.phoneNormalized ?: run {
                     invalidOrDup++
                     continue
                 }

@@ -89,6 +89,7 @@ import androidx.compose.ui.unit.sp
 import com.example.data.local.MessageCounts
 import com.example.data.local.OtpMessageEntity
 import com.example.data.local.OtpStatus
+import com.example.data.remote.SupabaseClient
 import com.example.ui.GatewayViewModel
 import com.example.ui.PermissionStatusState
 import com.example.ui.theme.AmberWarning
@@ -956,6 +957,70 @@ fun SupabaseSqlGuideDialog(onDismiss: () -> Unit) {
             Button(
                 onClick = {
                     clipboard.setText(AnnotatedString(GatewayViewModel.SUPABASE_SQL_SCHEMA))
+                    copied = true
+                },
+                modifier = Modifier.height(48.dp)
+            ) {
+                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(if (copied) "تم النسخ!" else "نسخ كود SQL")
+            }
+        }
+    )
+}
+
+@Composable
+fun CoordinationSqlGuideDialog(onDismiss: () -> Unit) {
+    val clipboard = LocalClipboardManager.current
+    var copied by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("جداول منع التكرار وإلغاء التسويق", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "إغلاق")
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "أنشئ هذه الجداول الاختيارية في Supabase SQL Editor لمزامنة طلبات إلغاء الرسائل التسويقية ومنع إرسال نفس الحملة مرتين عند تشغيل التطبيق على أكثر من جهاز. هذه الجداول منفصلة تماماً ولا تعدّل أو تحذف بيانات profiles أو subscriptions أو subscription_plans:",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Text(
+                            text = SupabaseClient.COORDINATION_SQL_SCHEMA,
+                            modifier = Modifier.padding(12.dp),
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    clipboard.setText(AnnotatedString(SupabaseClient.COORDINATION_SQL_SCHEMA))
                     copied = true
                 },
                 modifier = Modifier.height(48.dp)

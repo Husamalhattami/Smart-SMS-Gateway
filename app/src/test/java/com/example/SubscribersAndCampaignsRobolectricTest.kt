@@ -16,10 +16,8 @@ import com.example.data.local.CampaignCategory
 import com.example.data.local.GatewayConfig
 import com.example.data.local.GatewayPreferences
 import com.example.data.local.OptOutEntity
-import com.example.data.local.OtpStatus
 import com.example.data.local.SecretStorage
 import com.example.data.remote.SubscriberInfo
-import com.example.data.remote.SubscriptionDateParser
 import com.example.data.remote.SubscriptionStatus
 import com.example.data.remote.SupabaseClient
 import com.example.sms.AndroidSmsDispatcher
@@ -29,6 +27,8 @@ import com.example.ui.CampaignAudience
 import com.example.ui.ExpiryWindowFilter
 import com.example.ui.SubscriberStatusFilter
 import com.example.ui.SubscribersViewModel
+import com.example.util.PhoneNormalizationResult
+import com.example.util.PhoneNumberNormalizer
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import okhttp3.Interceptor
@@ -39,7 +39,9 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -48,6 +50,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowSmsManager
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
@@ -58,23 +64,50 @@ private class TestSecretStorage(private var key: String = "test-service-key") : 
     override fun clearApiKey() { key = "" }
 }
 
-private class ReadOnlySubscriberInterceptor(
-    private val responseJson: () -> String
+private class ThreeTableMockInterceptor(
+    private val profilesJson: () -> String = { "[]" },
+    private val subscriptionsJson: () -> String = { "[]" },
+    private val plansJson: () -> String = { "[]" },
+    private val optOutsCodeAndJson: () -> Pair<Int, String> = { 404 to """{"code":"PGRST205","message":"table not found"}""" },
+    private val dispatchesHandler: (method: String, body: String) -> Pair<Int, String> = { _, _ -> 404 to """{"code":"PGRST205"}""" },
+    private val forcedErrorForTable: Map<String, Pair<Int, String>> = emptyMap()
 ) : Interceptor {
-    val recordedMethods = mutableListOf<String>()
-    val recordedUrls = mutableListOf<String>()
+    val recordedRequests = mutableListOf<Pair<String, String>>() // method to path
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val req = chain.request()
-        recordedMethods.add(req.method)
-        recordedUrls.add(req.url.toString())
+        val path = req.url.encodedPath
+        val method = req.method
+        recordedRequests.add(method to path)
 
-        val body = if (req.method == "GET") responseJson() else "[]"
+        for ((tbl, errPair) in forcedErrorForTable) {
+            if (path.endsWith("/$tbl")) {
+                return buildResponse(req, errPair.first, errPair.second)
+            }
+        }
+
+        val (code, body) = when {
+            path.endsWith("/profiles") -> 200 to profilesJson()
+            path.endsWith("/subscriptions") -> 200 to subscriptionsJson()
+            path.endsWith("/subscription_plans") -> 200 to plansJson()
+            path.endsWith("/sms_opt_outs") -> optOutsCodeAndJson()
+            path.endsWith("/sms_campaign_dispatches") -> {
+                val buf = okio.Buffer()
+                req.body?.writeTo(buf)
+                dispatchesHandler(method, buf.readUtf8())
+            }
+            else -> 404 to """{"code":"PGRST205","message":"Could not find the table"}"""
+        }
+
+        return buildResponse(req, code, body)
+    }
+
+    private fun buildResponse(req: okhttp3.Request, code: Int, body: String): Response {
         return Response.Builder()
             .request(req)
             .protocol(Protocol.HTTP_1_1)
-            .code(200)
-            .message("OK")
+            .code(code)
+            .message(if (code in 200..299) "OK" else "Error")
             .body(body.toResponseBody("application/json".toMediaType()))
             .build()
     }
@@ -89,7 +122,7 @@ class SubscribersAndCampaignsRobolectricTest {
     private lateinit var prefs: GatewayPreferences
     private lateinit var engine: OtpGatewayEngine
     private val fakeClock = AtomicLong(1_750_000_000_000L)
-    private lateinit var interceptor: ReadOnlySubscriberInterceptor
+    private lateinit var interceptor: ThreeTableMockInterceptor
 
     @Before
     fun setUp() {
@@ -112,7 +145,7 @@ class SubscribersAndCampaignsRobolectricTest {
             .build()
         prefs = GatewayPreferences(context)
 
-        interceptor = ReadOnlySubscriberInterceptor { "[]" }
+        interceptor = ThreeTableMockInterceptor()
         val okHttp = OkHttpClient.Builder().addInterceptor(interceptor).build()
         val supabaseClient = SupabaseClient(okHttp)
 
@@ -136,246 +169,266 @@ class SubscribersAndCampaignsRobolectricTest {
     }
 
     @Test
-    fun `fetchSubscribers performs strictly GET requests and computes statuses and daysRemaining`() = runTest {
+    fun `default preferences target profiles, subscriptions, subscription_plans and display_name`() = runTest {
+        val defaultCfg = GatewayConfig()
+        assertEquals("profiles", defaultCfg.profilesTableName)
+        assertEquals("subscriptions", defaultCfg.subscriptionsTableName)
+        assertEquals("subscription_plans", defaultCfg.plansTableName)
+        assertEquals("display_name", defaultCfg.subNameColumn)
+
+        val stored = prefs.configFlow.first()
+        assertEquals("profiles", stored.profilesTableName)
+        assertEquals("subscriptions", stored.subscriptionsTableName)
+        assertEquals("subscription_plans", stored.plansTableName)
+        assertEquals("display_name", stored.subNameColumn)
+    }
+
+    @Test
+    fun `fetchSubscribers joins 3 real tables, uses display_name, deduplicates multiple subscriptions, and never uses email as phone`() = runTest {
         val now = System.currentTimeMillis()
         val dayMs = TimeUnit.DAYS.toMillis(1)
-        val isoFmt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).apply {
-            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
         }
-        val activeEnd = isoFmt.format(java.util.Date(now + 25 * dayMs))
-        val expiringEnd = isoFmt.format(java.util.Date(now + 4 * dayMs))
-        val expiredEnd = isoFmt.format(java.util.Date(now - 3 * dayMs))
-        val startIso = isoFmt.format(java.util.Date(now - 30 * dayMs))
+        val startIso = isoFmt.format(Date(now - 60 * dayMs))
+        val oldExpiredEnd = isoFmt.format(Date(now - 15 * dayMs))
+        val activeEnd = isoFmt.format(Date(now + 28 * dayMs))
+        val expiringEnd = isoFmt.format(Date(now + 4 * dayMs))
+        val futureCancelledEnd = isoFmt.format(Date(now + 90 * dayMs))
 
-        val payload = """
+        val profilesJson = """
             [
-              {
-                "id": "u1",
-                "full_name": "أحمد علي",
-                "phone": "771112233",
-                "plans": { "name": "الباقة الذهبية" },
-                "subscription_start": "$startIso",
-                "subscription_end": "$activeEnd",
-                "marketing_opt_out": false
-              },
-              {
-                "id": "u2",
-                "full_name": "سالم محمد",
-                "phone": "+967733445566",
-                "plan_name": "الباقة الشهرية",
-                "subscription_start": "$startIso",
-                "subscription_end": "$expiringEnd",
-                "marketing_opt_out": false
-              },
-              {
-                "id": "u3",
-                "full_name": "فهد صالح",
-                "phone": "711223344",
-                "plan_name": "الباقة الأساسية",
-                "subscription_start": "$startIso",
-                "subscription_end": "$expiredEnd",
-                "marketing_opt_out": true
-              }
+              { "id": "u1", "display_name": "أحمد علي", "phone": "771112233", "phone_verified": true },
+              { "id": "u2", "display_name": "سالم محمد", "email": "salem773344556@gmail.com" },
+              { "id": "u3", "display_name": "فهد صالح", "phone": "711223344", "phone_verified": false },
+              { "id": "u4", "display_name": "ماجد يحيى", "phone": "+967733556677" }
             ]
         """.trimIndent()
 
-        val readOnlyInterceptor = ReadOnlySubscriberInterceptor { payload }
-        val client = SupabaseClient(OkHttpClient.Builder().addInterceptor(readOnlyInterceptor).build())
-        val config = GatewayConfig(
-            supabaseUrl = "https://worker-app.supabase.co",
-            subscribersTableName = "subscribers",
-            subSelectQuery = "*,plans(name)"
+        val plansJson = """
+            [
+              { "id": "p-basic", "name": "الباقة الأساسية" },
+              { "id": "p-gold", "name": "الباقة الذهبية" }
+            ]
+        """.trimIndent()
+
+        val subscriptionsJson = """
+            [
+              { "id": "sub-1-old", "user_id": "u1", "plan_id": "p-basic", "status": "expired", "starts_at": "$startIso", "ends_at": "$oldExpiredEnd" },
+              { "id": "sub-1-active", "user_id": "u1", "plan_id": "p-gold", "status": "active", "starts_at": "$startIso", "ends_at": "$activeEnd" },
+              { "id": "sub-2-cancel", "user_id": "u2", "plan_id": "p-gold", "status": "cancelled", "starts_at": "$startIso", "ends_at": "$futureCancelledEnd" },
+              { "id": "sub-2-expiring", "user_id": "u2", "plan_id": "p-basic", "status": "active", "starts_at": "$startIso", "ends_at": "$expiringEnd" },
+              { "id": "sub-3-expired", "user_id": "u3", "plan_id": "p-basic", "status": "expired", "starts_at": "$startIso", "ends_at": "$oldExpiredEnd" }
+            ]
+        """.trimIndent()
+
+        val mockInterceptor = ThreeTableMockInterceptor(
+            profilesJson = { profilesJson },
+            subscriptionsJson = { subscriptionsJson },
+            plansJson = { plansJson },
+            optOutsCodeAndJson = { 200 to """[{"phone_normalized":"+967733556677"}]""" },
+            dispatchesHandler = { _, _ -> 200 to "[]" }
         )
 
-        val result = client.fetchSubscribers(config, "secret-key")
+        val client = SupabaseClient(OkHttpClient.Builder().addInterceptor(mockInterceptor).build())
+        val config = GatewayConfig(supabaseUrl = "https://worker-app.supabase.co")
+
+        val result = client.fetchSubscribers(config, "secret-key", nowMillis = now)
         assertTrue("Expected success, got ${result.exceptionOrNull()}", result.isSuccess)
-        val subs = result.getOrThrow()
-        assertEquals(3, subs.size)
+        val fetch = result.getOrThrow()
 
-        // Strictly read-only GET requests
-        assertTrue(readOnlyInterceptor.recordedMethods.all { it == "GET" })
+        // Must NEVER query legacy "subscribers" table
+        assertTrue(mockInterceptor.recordedRequests.none { it.second.endsWith("/subscribers") })
+        // Core queries must be strictly GET
+        assertTrue(mockInterceptor.recordedRequests.all { it.first == "GET" })
+        assertTrue(fetch.crossDeviceCoordinatorReady)
+        assertEquals(4, fetch.profilesCount)
+        assertEquals(5, fetch.subscriptionsCount)
+        assertEquals(2, fetch.plansCount)
 
-        val active = subs.first { it.id == "u1" }
-        assertEquals("أحمد علي", active.name)
-        assertEquals("+967771112233", active.phoneNormalized)
-        assertEquals("الباقة الذهبية", active.planName)
-        assertEquals(SubscriptionStatus.ACTIVE, active.status)
-        assertTrue(!active.remoteOptOut)
+        // Each profile appears strictly ONCE
+        assertEquals(4, fetch.subscribers.size)
 
-        val expiring = subs.first { it.id == "u2" }
-        assertEquals(SubscriptionStatus.EXPIRING_SOON, expiring.status)
-        assertTrue((expiring.daysRemaining ?: 99) in 3..5)
+        // u1: picked active gold plan over old expired basic plan
+        val u1 = fetch.subscribers.first { it.id == "u1" }
+        assertEquals("أحمد علي", u1.name)
+        assertEquals("+967771112233", u1.phoneNormalized)
+        assertEquals("الباقة الذهبية", u1.planName)
+        assertEquals(SubscriptionStatus.ACTIVE, u1.status)
+        assertEquals(2, u1.subscriptionCount)
+        assertTrue(u1.canReceiveSms)
 
-        val expired = subs.first { it.id == "u3" }
-        assertEquals(SubscriptionStatus.EXPIRED, expired.status)
-        assertTrue(expired.remoteOptOut)
+        // u2: email MUST NOT be treated as phone; expiring active sub MUST beat cancelled future sub!
+        val u2 = fetch.subscribers.first { it.id == "u2" }
+        assertEquals("سالم محمد", u2.name)
+        assertNull(u2.phoneNormalized)
+        assertFalse(u2.canReceiveSms)
+        assertEquals("الباقة الأساسية", u2.planName)
+        assertEquals(SubscriptionStatus.EXPIRING_SOON, u2.status)
+        assertEquals(2, u2.subscriptionCount)
+
+        // u3: unverified phone MUST be blocked from SMS
+        val u3 = fetch.subscribers.first { it.id == "u3" }
+        assertEquals("+967711223344", u3.phoneNormalized)
+        assertFalse(u3.phoneVerified)
+        assertFalse(u3.canReceiveSms)
+        assertEquals(SubscriptionStatus.EXPIRED, u3.status)
+
+        // u4: no subscription row & opted out via remote sms_opt_outs table
+        val u4 = fetch.subscribers.first { it.id == "u4" }
+        assertEquals(SubscriptionStatus.NO_SUBSCRIPTION, u4.status)
+        assertTrue(u4.remoteOptOut)
+        assertFalse(u4.canReceiveSms)
     }
 
     @Test
-    fun `filterSubscribers supports name, phone, status, and 3-7-15 day expiry windows`() {
-        val list = listOf(
-            SubscriberInfo(
-                id = "1",
-                name = "عمر الحميري",
-                phoneRaw = "770001111",
-                phoneNormalized = "+967770001111",
-                planName = "سنوي",
-                startDateMillis = null,
-                endDateMillis = null,
-                startDateFormatted = "-",
-                endDateFormatted = "-",
-                daysRemaining = 2,
-                status = SubscriptionStatus.EXPIRING_SOON
-            ),
-            SubscriberInfo(
-                id = "2",
-                name = "خالد عبده",
-                phoneRaw = "770002222",
-                phoneNormalized = "+967770002222",
-                planName = "شهري",
-                startDateMillis = null,
-                endDateMillis = null,
-                startDateFormatted = "-",
-                endDateFormatted = "-",
-                daysRemaining = 6,
-                status = SubscriptionStatus.EXPIRING_SOON
-            ),
-            SubscriberInfo(
-                id = "3",
-                name = "نايف سعيد",
-                phoneRaw = "770003333",
-                phoneNormalized = "+967770003333",
-                planName = "سنوي",
-                startDateMillis = null,
-                endDateMillis = null,
-                startDateFormatted = "-",
-                endDateFormatted = "-",
-                daysRemaining = 40,
-                status = SubscriptionStatus.ACTIVE
-            ),
-            SubscriberInfo(
-                id = "4",
-                name = "ياسر عبدالله",
-                phoneRaw = "770004444",
-                phoneNormalized = "+967770004444",
-                planName = "شهري",
-                startDateMillis = null,
-                endDateMillis = null,
-                startDateFormatted = "-",
-                endDateFormatted = "-",
-                daysRemaining = -2,
-                status = SubscriptionStatus.EXPIRED
+    fun `phone normalizer strictly rejects emails containing digits`() {
+        val emailRes = PhoneNumberNormalizer.normalize("user771234567@gmail.com")
+        assertTrue(emailRes is PhoneNormalizationResult.Invalid)
+
+        val alphaRes = PhoneNumberNormalizer.normalize("abc771234567")
+        assertTrue(alphaRes is PhoneNormalizationResult.Invalid)
+
+        val client = SupabaseClient()
+        val cfgErr = client.validateSubscribersConfig(
+            GatewayConfig(
+                supabaseUrl = "https://worker-app.supabase.co",
+                subPhoneColumn = "email"
             )
         )
-
-        val within3 = SubscribersViewModel.filterSubscribers(
-            list, SubscriberStatusFilter.ALL, ExpiryWindowFilter.DAYS_3, ""
-        )
-        assertEquals(listOf("1"), within3.map { it.id })
-
-        val within7 = SubscribersViewModel.filterSubscribers(
-            list, SubscriberStatusFilter.ALL, ExpiryWindowFilter.DAYS_7, ""
-        )
-        assertEquals(listOf("1", "2"), within7.map { it.id })
-
-        val byPhone = SubscribersViewModel.filterSubscribers(
-            list, SubscriberStatusFilter.ALL, ExpiryWindowFilter.ANY, "770003333"
-        )
-        assertEquals(listOf("3"), byPhone.map { it.id })
-
-        val expiredOnly = SubscribersViewModel.filterSubscribers(
-            list, SubscriberStatusFilter.EXPIRED, ExpiryWindowFilter.ANY, ""
-        )
-        assertEquals(listOf("4"), expiredOnly.map { it.id })
+        assertNotNull(cfgErr)
     }
 
     @Test
-    fun `enqueueAndDispatchCampaign deduplicates phones, respects opt-outs, and dispatches via SmsManager`() = runTest {
-        // Local opt-out for 772222222
-        db.optOutDao().upsert(
-            OptOutEntity(
-                phoneNormalized = "+967772222222",
-                subscriberName = "مشترك محظور محلياً"
+    fun `supabase client reports clear Arabic errors for 400, 401, 403, and 404`() = runTest {
+        val cases = listOf(
+            Triple(400, """{"code":"42703","message":"column foo does not exist"}""", "400"),
+            Triple(401, """{"message":"Invalid API key"}""", "401"),
+            Triple(403, """{"code":"42501","message":"permission denied"}""", "403"),
+            Triple(404, """{"code":"PGRST205","message":"table not found"}""", "404")
+        )
+
+        for ((code, body, expectedCode) in cases) {
+            val errInterceptor = ThreeTableMockInterceptor(
+                forcedErrorForTable = mapOf("subscriptions" to (code to body))
             )
+            val client = SupabaseClient(OkHttpClient.Builder().addInterceptor(errInterceptor).build())
+            val res = client.fetchSubscribers(
+                GatewayConfig(supabaseUrl = "https://worker-app.supabase.co"),
+                "key"
+            )
+            assertTrue(res.isFailure)
+            val msg = res.exceptionOrNull()?.message.orEmpty()
+            assertTrue("Expected code $expectedCode in '$msg'", msg.contains(expectedCode))
+            if (code != 401) {
+                assertTrue("Expected table name subscriptions in '$msg'", msg.contains("subscriptions"))
+            }
+        }
+    }
+
+    @Test
+    fun `campaign blocks unverified phones, emails, opted-out users, and honors cross-device atomic claims`() = runTest {
+        // Pretend Supabase already has an opt-out for +967772222222 and already claimed +967774444444 on another device
+        val claimedPhones = mutableSetOf("+967774444444")
+        val coordInterceptor = ThreeTableMockInterceptor(
+            optOutsCodeAndJson = { 200 to """[{"phone_normalized":"+967772222222"}]""" },
+            dispatchesHandler = { method, body ->
+                if (method == "POST") {
+                    val match = Regex("\"phone_normalized\"\\s*:\\s*\"([^\"]+)\"").find(body)
+                    val phone = match?.groupValues?.get(1).orEmpty()
+                    if (claimedPhones.add(phone)) {
+                        201 to """[{"phone_normalized":"$phone"}]"""
+                    } else {
+                        200 to "[]" // already claimed by another device
+                    }
+                } else {
+                    200 to "[]"
+                }
+            }
+        )
+
+        val coordEngine = OtpGatewayEngine(
+            dao = db.otpMessageDao(),
+            preferences = prefs,
+            secretStorage = TestSecretStorage("valid-key"),
+            supabaseClient = SupabaseClient(OkHttpClient.Builder().addInterceptor(coordInterceptor).build()),
+            smsDispatcher = AndroidSmsDispatcher(context),
+            simCardManager = SimCardManager(context),
+            campaignDao = db.campaignDao(),
+            optOutDao = db.optOutDao(),
+            clock = { fakeClock.get() },
+            batchPaceDelayMs = 0L
+        )
+
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://worker-app.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 10,
+            maxRetries = 3,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
         )
 
         val subscribers = listOf(
+            // Valid & confirmed -> SHOULD SEND
             SubscriberInfo(
-                id = "s1",
-                name = "طارق",
-                phoneRaw = "771111111",
-                phoneNormalized = "+967771111111",
-                planName = "الباقة الاحترافية",
-                startDateMillis = null,
-                endDateMillis = null,
-                startDateFormatted = "-",
-                endDateFormatted = "2026/05/01",
-                daysRemaining = 5,
-                status = SubscriptionStatus.EXPIRING_SOON,
-                remoteOptOut = false
+                id = "s1", name = "طارق", phoneRaw = "771111111", phoneNormalized = "+967771111111",
+                planName = "الذهبية", startDateMillis = null, endDateMillis = null,
+                startDateFormatted = "-", endDateFormatted = "-", daysRemaining = 5,
+                status = SubscriptionStatus.EXPIRING_SOON, phoneVerified = true, phoneVerificationKnown = true
             ),
-            // Duplicate normalized phone of s1 -> MUST NOT send twice in same campaign
+            // Remotely opted out via sms_opt_outs -> MUST SKIP
             SubscriberInfo(
-                id = "s1-dup",
-                name = "طارق مكرر",
-                phoneRaw = "00967771111111",
-                phoneNormalized = "+967771111111",
-                planName = "الباقة الاحترافية",
-                startDateMillis = null,
-                endDateMillis = null,
-                startDateFormatted = "-",
-                endDateFormatted = "2026/05/01",
-                daysRemaining = 5,
-                status = SubscriptionStatus.EXPIRING_SOON,
-                remoteOptOut = false
+                id = "s2", name = "سعيد", phoneRaw = "772222222", phoneNormalized = "+967772222222",
+                planName = "أساسي", startDateMillis = null, endDateMillis = null,
+                startDateFormatted = "-", endDateFormatted = "-", daysRemaining = 10,
+                status = SubscriptionStatus.EXPIRING_SOON
             ),
-            // Locally opted-out -> MUST skip
+            // Email disguised as phone -> MUST SKIP
             SubscriberInfo(
-                id = "s2",
-                name = "سعيد",
-                phoneRaw = "772222222",
-                phoneNormalized = "+967772222222",
-                planName = "أساسي",
-                startDateMillis = null,
-                endDateMillis = null,
-                startDateFormatted = "-",
-                endDateFormatted = "-",
-                daysRemaining = 10,
-                status = SubscriptionStatus.EXPIRING_SOON,
-                remoteOptOut = false
+                id = "s3", name = "بريد", phoneRaw = "test773333333@gmail.com", phoneNormalized = null,
+                planName = "أساسي", startDateMillis = null, endDateMillis = null,
+                startDateFormatted = "-", endDateFormatted = "-", daysRemaining = 10,
+                status = SubscriptionStatus.ACTIVE
             ),
-            // Remotely opted-out -> MUST skip
+            // Already claimed on another device -> MUST SKIP
             SubscriberInfo(
-                id = "s3",
-                name = "ماجد",
-                phoneRaw = "773333333",
-                phoneNormalized = "+967773333333",
-                planName = "سنوي",
-                startDateMillis = null,
-                endDateMillis = null,
-                startDateFormatted = "-",
-                endDateFormatted = "-",
-                daysRemaining = 20,
-                status = SubscriptionStatus.ACTIVE,
-                remoteOptOut = true
+                id = "s4", name = "جهاز آخر", phoneRaw = "774444444", phoneNormalized = "+967774444444",
+                planName = "أساسي", startDateMillis = null, endDateMillis = null,
+                startDateFormatted = "-", endDateFormatted = "-", daysRemaining = 10,
+                status = SubscriptionStatus.ACTIVE
+            ),
+            // Explicitly unverified phone -> MUST SKIP
+            SubscriberInfo(
+                id = "s5", name = "غير مؤكد", phoneRaw = "775555555", phoneNormalized = "+967775555555",
+                planName = "أساسي", startDateMillis = null, endDateMillis = null,
+                startDateFormatted = "-", endDateFormatted = "-", daysRemaining = 10,
+                status = SubscriptionStatus.ACTIVE, phoneVerified = false, phoneVerificationKnown = true
             )
         )
 
-        val res = engine.enqueueAndDispatchCampaign(
-            title = "عرض تجديد الصيف",
+        val res = coordEngine.enqueueAndDispatchCampaign(
+            title = "عرض موحد",
             category = CampaignCategory.OFFER,
-            messageTemplate = "مرحباً {name}، خصم خاص على {plan}",
+            messageTemplate = "مرحباً {name}، عرض خاص على {plan}",
             targetAudienceLabel = CampaignAudience.ALL.labelArabic,
             subscribers = subscribers,
-            respectOptOut = true
+            respectOptOut = true,
+            customCampaignKey = "offer-2026"
         )
 
         assertTrue(res.isSuccess)
         val summary = res.getOrThrow()
+        assertEquals("camp-offer-2026", summary.campaignId)
         assertEquals(1, summary.queuedCount)
-        assertEquals(2, summary.skippedOptOutCount)
-        assertEquals(1, summary.skippedInvalidOrDuplicateCount)
+        assertEquals(1, summary.skippedOptOutCount)
+        assertEquals(3, summary.skippedInvalidOrDuplicateCount)
         assertEquals(1, summary.dispatchedNowCount)
+        assertTrue(summary.usedCrossDeviceLock)
 
         val smsManager = context.getSystemService(SmsManager::class.java)
             ?: @Suppress("DEPRECATION") SmsManager.getDefault()
@@ -383,26 +436,63 @@ class SubscribersAndCampaignsRobolectricTest {
         val lastSent = shadowSms.lastSentTextMessageParams
         assertNotNull(lastSent)
         assertEquals("+967771111111", lastSent.destinationAddress)
-        assertEquals("مرحباً طارق، خصم خاص على الباقة الاحترافية", lastSent.text)
-
-        val campaignLogs = db.otpMessageDao().observeMessagesByCampaign(summary.campaignId).first()
-        assertEquals(1, campaignLogs.size)
-        val msg = campaignLogs.first()
-        assertEquals("طارق", msg.recipientName)
 
         // Simulate delivery broadcast
-        engine.handleSentBroadcast(
+        val msg = db.otpMessageDao().observeMessagesByCampaign(summary.campaignId).first().first()
+        coordEngine.handleSentBroadcast(
             messageId = msg.id,
             resultCode = Activity.RESULT_OK,
             errorCode = -1,
             isLastPart = true
         )
+        assertEquals(1, db.campaignDao().observeCampaignSummaries().first().first().sentCount)
+    }
 
-        val campaignSummaries = db.campaignDao().observeCampaignSummaries().first()
-        assertEquals(1, campaignSummaries.size)
-        assertEquals(1, campaignSummaries.first().sentCount)
-        assertEquals(0, campaignSummaries.first().failedCount)
-        assertTrue(interceptor.recordedMethods.isEmpty())
+    @Test
+    fun `filterSubscribers supports name, phone, status, and 3-7-15 day expiry windows`() {
+        val list = listOf(
+            SubscriberInfo(
+                id = "1", name = "عمر الحميري", phoneRaw = "770001111", phoneNormalized = "+967770001111",
+                planName = "سنوي", startDateMillis = null, endDateMillis = null,
+                startDateFormatted = "-", endDateFormatted = "-", daysRemaining = 2,
+                status = SubscriptionStatus.EXPIRING_SOON
+            ),
+            SubscriberInfo(
+                id = "2", name = "خالد عبده", phoneRaw = "770002222", phoneNormalized = "+967770002222",
+                planName = "شهري", startDateMillis = null, endDateMillis = null,
+                startDateFormatted = "-", endDateFormatted = "-", daysRemaining = 6,
+                status = SubscriptionStatus.EXPIRING_SOON
+            ),
+            SubscriberInfo(
+                id = "3", name = "نايف سعيد", phoneRaw = "770003333", phoneNormalized = "+967770003333",
+                planName = "سنوي", startDateMillis = null, endDateMillis = null,
+                startDateFormatted = "-", endDateFormatted = "-", daysRemaining = 40,
+                status = SubscriptionStatus.ACTIVE
+            ),
+            SubscriberInfo(
+                id = "4", name = "ياسر عبدالله", phoneRaw = "770004444", phoneNormalized = "+967770004444",
+                planName = "شهري", startDateMillis = null, endDateMillis = null,
+                startDateFormatted = "-", endDateFormatted = "-", daysRemaining = -2,
+                status = SubscriptionStatus.EXPIRED
+            )
+        )
+
+        assertEquals(
+            listOf("1"),
+            SubscribersViewModel.filterSubscribers(list, SubscriberStatusFilter.ALL, ExpiryWindowFilter.DAYS_3, "").map { it.id }
+        )
+        assertEquals(
+            listOf("1", "2"),
+            SubscribersViewModel.filterSubscribers(list, SubscriberStatusFilter.ALL, ExpiryWindowFilter.DAYS_7, "").map { it.id }
+        )
+        assertEquals(
+            listOf("3"),
+            SubscribersViewModel.filterSubscribers(list, SubscriberStatusFilter.ALL, ExpiryWindowFilter.ANY, "770003333").map { it.id }
+        )
+        assertEquals(
+            listOf("4"),
+            SubscribersViewModel.filterSubscribers(list, SubscriberStatusFilter.EXPIRED, ExpiryWindowFilter.ANY, "").map { it.id }
+        )
     }
 
     @Test

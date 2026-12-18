@@ -103,17 +103,20 @@ fun SettingsScreen(
         statusColumn: String
     ) -> Unit,
     onSaveSubscriberSettings: (
-        subscribersTableName: String,
+        profilesTableName: String,
+        subscriptionsTableName: String,
+        plansTableName: String,
         nameColumn: String,
         phoneColumn: String,
         planColumn: String,
         startDateColumn: String,
         endDateColumn: String,
+        statusColumn: String,
         optOutColumn: String,
-        selectQuery: String,
         renewalTemplate: String
     ) -> Unit,
     onOpenSqlGuide: () -> Unit,
+    onOpenCoordinationSqlGuide: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var supabaseUrl by remember { mutableStateOf(state.config.supabaseUrl) }
@@ -130,13 +133,15 @@ fun SettingsScreen(
     var autoStartOnBoot by remember { mutableStateOf(state.config.autoStartOnBoot) }
     var showAdvancedColumns by remember { mutableStateOf(false) }
 
-    var subscribersTableName by remember { mutableStateOf(state.config.subscribersTableName) }
-    var subSelectQuery by remember { mutableStateOf(state.config.subSelectQuery) }
+    var profilesTableName by remember { mutableStateOf(state.config.profilesTableName) }
+    var subscriptionsTableName by remember { mutableStateOf(state.config.subscriptionsTableName) }
+    var plansTableName by remember { mutableStateOf(state.config.plansTableName) }
     var subNameColumn by remember { mutableStateOf(state.config.subNameColumn) }
     var subPhoneColumn by remember { mutableStateOf(state.config.subPhoneColumn) }
     var subPlanColumn by remember { mutableStateOf(state.config.subPlanColumn) }
     var subStartDateColumn by remember { mutableStateOf(state.config.subStartDateColumn) }
     var subEndDateColumn by remember { mutableStateOf(state.config.subEndDateColumn) }
+    var subStatusColumn by remember { mutableStateOf(state.config.subStatusColumn) }
     var subOptOutColumn by remember { mutableStateOf(state.config.subOptOutColumn) }
     var renewalTemplate by remember { mutableStateOf(state.config.renewalTemplate) }
     var showSubColumns by remember { mutableStateOf(false) }
@@ -570,18 +575,33 @@ fun SettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.People,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                            Text(
-                                text = "ربط مشتركي «حساب العامل الذكي»",
-                                style = MaterialTheme.typography.titleMedium
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.People,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = "ربط مشتركي «حساب العامل الذكي»",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                            }
+                            TextButton(
+                                onClick = onOpenCoordinationSqlGuide,
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("SQL المزامنة")
+                            }
                         }
 
                         Surface(
@@ -603,33 +623,44 @@ fun SettingsScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
-                                    text = "استعلام قراءة فقط (GET): يجلب بيانات الاشتراكات الحقيقية دون تعديل أو حذف أي سجل.",
+                                    text = "استعلام قراءة فقط (GET) عبر الجداول الثلاثة الفعلية: profiles و subscriptions و subscription_plans دون تعديل أو حذف بيانات المستخدمين.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                             }
                         }
 
-                        OutlinedTextField(
-                            value = subscribersTableName,
-                            onValueChange = { subscribersTableName = it },
-                            label = { Text("اسم جدول المشتركين / الاشتراكات في Supabase") },
-                            placeholder = { Text("subscribers أو subscriptions") },
-                            singleLine = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("subscribers_table_input")
-                        )
-
                         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                             OutlinedTextField(
-                                value = subSelectQuery,
-                                onValueChange = { subSelectQuery = it },
-                                label = { Text("PostgREST select query") },
-                                placeholder = { Text("* أو *,plans(name)") },
+                                value = profilesTableName,
+                                onValueChange = { profilesTableName = it },
+                                label = { Text("جدول الملفات الشخصية (profiles)") },
                                 singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("profiles_table_input")
                             )
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = subscriptionsTableName,
+                                    onValueChange = { subscriptionsTableName = it },
+                                    label = { Text("جدول الاشتراكات (subscriptions)") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("subscriptions_table_input")
+                                )
+                                OutlinedTextField(
+                                    value = plansTableName,
+                                    onValueChange = { plansTableName = it },
+                                    label = { Text("جدول الباقات (subscription_plans)") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("plans_table_input")
+                                )
+                            }
                         }
 
                         Row(
@@ -641,7 +672,7 @@ fun SettingsScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "تخصيص أسماء أعمدة جدول المشتركين",
+                                text = "تخصيص أسماء الأعمدة في الجداول الثلاثة",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -658,14 +689,14 @@ fun SettingsScreen(
                                     OutlinedTextField(
                                         value = subNameColumn,
                                         onValueChange = { subNameColumn = it },
-                                        label = { Text("عمود الاسم") },
+                                        label = { Text("عمود الاسم (display_name)") },
                                         singleLine = true,
                                         modifier = Modifier.weight(1f)
                                     )
                                     OutlinedTextField(
                                         value = subPhoneColumn,
                                         onValueChange = { subPhoneColumn = it },
-                                        label = { Text("عمود الهاتف") },
+                                        label = { Text("عمود الهاتف (phone)") },
                                         singleLine = true,
                                         modifier = Modifier.weight(1f)
                                     )
@@ -674,14 +705,14 @@ fun SettingsScreen(
                                     OutlinedTextField(
                                         value = subPlanColumn,
                                         onValueChange = { subPlanColumn = it },
-                                        label = { Text("عمود الباقة") },
+                                        label = { Text("اسم الباقة (name)") },
                                         singleLine = true,
                                         modifier = Modifier.weight(1f)
                                     )
                                     OutlinedTextField(
-                                        value = subOptOutColumn,
-                                        onValueChange = { subOptOutColumn = it },
-                                        label = { Text("عمود إلغاء التسويق") },
+                                        value = subStatusColumn,
+                                        onValueChange = { subStatusColumn = it },
+                                        label = { Text("حالة الاشتراك (status)") },
                                         singleLine = true,
                                         modifier = Modifier.weight(1f)
                                     )
@@ -690,7 +721,7 @@ fun SettingsScreen(
                                     OutlinedTextField(
                                         value = subStartDateColumn,
                                         onValueChange = { subStartDateColumn = it },
-                                        label = { Text("تاريخ الاشتراك") },
+                                        label = { Text("تاريخ البداية") },
                                         singleLine = true,
                                         modifier = Modifier.weight(1f)
                                     )
@@ -702,6 +733,13 @@ fun SettingsScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
+                                OutlinedTextField(
+                                    value = subOptOutColumn,
+                                    onValueChange = { subOptOutColumn = it },
+                                    label = { Text("عمود إلغاء التسويق (اختياري)") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
                             }
                         }
 
@@ -716,14 +754,16 @@ fun SettingsScreen(
                         Button(
                             onClick = {
                                 onSaveSubscriberSettings(
-                                    subscribersTableName,
+                                    profilesTableName,
+                                    subscriptionsTableName,
+                                    plansTableName,
                                     subNameColumn,
                                     subPhoneColumn,
                                     subPlanColumn,
                                     subStartDateColumn,
                                     subEndDateColumn,
+                                    subStatusColumn,
                                     subOptOutColumn,
-                                    subSelectQuery,
                                     renewalTemplate
                                 )
                             },

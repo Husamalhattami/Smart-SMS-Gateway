@@ -12,6 +12,7 @@ import com.example.data.local.OtpMessageEntity
 import com.example.data.local.OtpStatus
 import com.example.data.local.SecretStorage
 import com.example.data.local.SmsMessageType
+import com.example.data.remote.RemoteDispatchClaimResult
 import com.example.data.remote.SubscriberInfo
 import com.example.data.remote.SubscriptionDateParser
 import com.example.data.remote.SupabaseClient
@@ -42,7 +43,8 @@ data class CampaignDispatchSummary(
     val queuedCount: Int,
     val skippedOptOutCount: Int,
     val skippedInvalidOrDuplicateCount: Int,
-    val dispatchedNowCount: Int
+    val dispatchedNowCount: Int,
+    val usedCrossDeviceLock: Boolean = false
 )
 
 class OtpGatewayEngine(
@@ -126,8 +128,10 @@ class OtpGatewayEngine(
 
     /**
      * Enqueues and dispatches a marketing campaign or batch renewal via the real SIM SMS gateway.
-     * - Respects both Supabase & local marketing opt-out flags.
-     * - Strictly prevents duplicate SMS to the same phone number within a single campaign.
+     * - Strictly requires a valid, non-email, confirmed phone number.
+     * - Merges remote Supabase `sms_opt_outs`, profile/subscription opt-out flags, and local opt-out table.
+     * - Uses atomic remote claim (`sms_campaign_dispatches`) when available to prevent duplicate sends across devices,
+     *   and always enforces local Room unique index `(campaignId, phoneNormalized)`.
      */
     suspend fun enqueueAndDispatchCampaign(
         title: String,
@@ -135,7 +139,8 @@ class OtpGatewayEngine(
         messageTemplate: String,
         targetAudienceLabel: String,
         subscribers: List<SubscriberInfo>,
-        respectOptOut: Boolean = true
+        respectOptOut: Boolean = true,
+        customCampaignKey: String? = null
     ): Result<CampaignDispatchSummary> = cycleMutex.withLock {
         if (title.isBlank()) {
             return@withLock Result.failure(IllegalArgumentException("يرجى إدخال عنوان الحملة"))
@@ -149,14 +154,28 @@ class OtpGatewayEngine(
 
         val now = clock()
         val config = preferences.configFlow.first()
-        val campaignId = "camp-${UUID.randomUUID()}"
+        val apiKey = secretStorage.getSupabaseApiKey()
+        val deviceId = preferences.getOrCreateDeviceId()
+        val campaignId = customCampaignKey?.trim()?.takeIf { it.isNotBlank() }
+            ?.replace(Regex("[^a-zA-Z0-9_-]"), "-")
+            ?.let { "camp-$it" }
+            ?: "camp-${UUID.randomUUID()}"
+
         val localOptOuts = optOutDao?.getAllOptedOutPhones()?.toSet().orEmpty()
+        val remoteOptOutsPair = if (config.supabaseUrl.isNotBlank() && apiKey.isNotBlank()) {
+            supabaseClient.fetchRemoteOptOuts(config, apiKey)
+        } else {
+            false to emptySet()
+        }
+        val remoteOptOuts = remoteOptOutsPair.second
         val seenPhones = mutableSetOf<String>()
         val simLabel = simCardManager.resolveSimLabel(config.selectedSubscriptionId)
 
         var queuedCount = 0
         var skippedOptOut = 0
         var skippedInvalidOrDup = 0
+        var usedCrossDeviceLock = false
+        var crossDeviceUnavailable = false
 
         val msgType = if (category == CampaignCategory.RENEWAL) {
             SmsMessageType.RENEWAL.name
@@ -165,6 +184,12 @@ class OtpGatewayEngine(
         }
 
         for (sub in subscribers) {
+            // Never send to emails or unverified phone numbers
+            if (sub.phoneRaw.contains('@') || (sub.phoneVerificationKnown && !sub.phoneVerified)) {
+                skippedInvalidOrDup++
+                continue
+            }
+
             val normalizedPhone = sub.phoneNormalized ?: when (val norm = PhoneNumberNormalizer.normalize(sub.phoneRaw)) {
                 is PhoneNormalizationResult.Valid -> norm.e164
                 is PhoneNormalizationResult.Invalid -> null
@@ -175,16 +200,51 @@ class OtpGatewayEngine(
                 continue
             }
 
-            val optedOut = sub.remoteOptOut || sub.localOptOut || normalizedPhone in localOptOuts
+            val optedOut = sub.remoteOptOut || sub.localOptOut ||
+                normalizedPhone in localOptOuts ||
+                normalizedPhone in remoteOptOuts
             if (respectOptOut && optedOut) {
                 skippedOptOut++
                 continue
             }
 
-            // Enforce single message per phone within the same campaign
+            // Enforce single message per phone within the same campaign locally
             if (!seenPhones.add(normalizedPhone) || dao.existsInCampaign(campaignId, normalizedPhone)) {
                 skippedInvalidOrDup++
                 continue
+            }
+
+            // Enforce cross-device deduplication via Supabase when coordination table is configured
+            if (!crossDeviceUnavailable && config.supabaseUrl.isNotBlank() && apiKey.isNotBlank()) {
+                val dispatchKey = "$campaignId:$normalizedPhone"
+                when (
+                    supabaseClient.claimCampaignDispatchRemotely(
+                        config = config,
+                        apiKey = apiKey,
+                        dispatchKey = dispatchKey,
+                        campaignId = campaignId,
+                        phoneNormalized = normalizedPhone,
+                        subscriberId = sub.id,
+                        gatewayId = deviceId
+                    )
+                ) {
+                    RemoteDispatchClaimResult.Claimed -> {
+                        usedCrossDeviceLock = true
+                    }
+                    RemoteDispatchClaimResult.AlreadyClaimed -> {
+                        usedCrossDeviceLock = true
+                        skippedInvalidOrDup++
+                        continue
+                    }
+                    RemoteDispatchClaimResult.TableNotConfigured -> {
+                        crossDeviceUnavailable = true
+                    }
+                    is RemoteDispatchClaimResult.Error -> {
+                        // Fail closed when remote coordinator exists but cannot confirm uniqueness
+                        skippedInvalidOrDup++
+                        continue
+                    }
+                }
             }
 
             val renderedBody = SubscriptionDateParser.renderSubscriberMessage(messageTemplate, sub)
@@ -219,7 +279,7 @@ class OtpGatewayEngine(
                 IllegalStateException(
                     when {
                         skippedOptOut > 0 -> "جميع المشتركين المحددين ألغوا استقبال الرسائل التسويقية أو أرقامهم غير صالحة"
-                        else -> "لا يوجد مستلمون بأرقام صالحة لإرسال الحملة"
+                        else -> "لا يوجد مستلمون بأرقام صالحة ومؤكدة لإرسال الحملة"
                     }
                 )
             )
@@ -247,7 +307,8 @@ class OtpGatewayEngine(
                 queuedCount = queuedCount,
                 skippedOptOutCount = skippedOptOut,
                 skippedInvalidOrDuplicateCount = skippedInvalidOrDup,
-                dispatchedNowCount = dispatchedNow
+                dispatchedNowCount = dispatchedNow,
+                usedCrossDeviceLock = usedCrossDeviceLock
             )
         )
     }
@@ -260,6 +321,18 @@ class OtpGatewayEngine(
             return@withLock Result.failure(SecurityException("صلاحية إرسال الرسائل (SEND_SMS) غير ممنوحة"))
         }
 
+        if (subscriber.phoneRaw.contains('@')) {
+            return@withLock Result.failure(
+                IllegalArgumentException("لا يمكن إرسال SMS إلى بريد إلكتروني؛ يرجى التأكد من رقم الهاتف")
+            )
+        }
+
+        if (subscriber.phoneVerificationKnown && !subscriber.phoneVerified) {
+            return@withLock Result.failure(
+                IllegalStateException("لا يمكن الإرسال: رقم هاتف المشترك (${subscriber.name}) غير مؤكد")
+            )
+        }
+
         val normalizedPhone = subscriber.phoneNormalized
             ?: when (val norm = PhoneNumberNormalizer.normalize(subscriber.phoneRaw)) {
                 is PhoneNormalizationResult.Valid -> norm.e164
@@ -268,15 +341,21 @@ class OtpGatewayEngine(
                 }
             }
 
+        val config = preferences.configFlow.first()
+        val apiKey = secretStorage.getSupabaseApiKey()
         val localOptOuts = optOutDao?.getAllOptedOutPhones()?.toSet().orEmpty()
-        if (subscriber.isOptedOut || normalizedPhone in localOptOuts) {
+        val remoteOptOuts = if (config.supabaseUrl.isNotBlank() && apiKey.isNotBlank()) {
+            supabaseClient.fetchRemoteOptOuts(config, apiKey).second
+        } else {
+            emptySet()
+        }
+        if (subscriber.isOptedOut || normalizedPhone in localOptOuts || normalizedPhone in remoteOptOuts) {
             return@withLock Result.failure(
                 IllegalStateException("هذا المشترك (${subscriber.name}) طلب عدم استقبال الرسائل")
             )
         }
 
         val now = clock()
-        val config = preferences.configFlow.first()
         val simLabel = simCardManager.resolveSimLabel(config.selectedSubscriptionId)
         val renderedBody = SubscriptionDateParser.renderSubscriberMessage(messageTemplate, subscriber)
         val id = "renewal-${UUID.randomUUID()}"
@@ -492,6 +571,25 @@ class OtpGatewayEngine(
             val config = preferences.configFlow.first()
             val apiKey = secretStorage.getSupabaseApiKey()
             syncUnsyncedStatuses(config, apiKey)
+        } else if (entity.campaignId != null) {
+            val config = preferences.configFlow.first()
+            val apiKey = secretStorage.getSupabaseApiKey()
+            val updated = dao.getById(messageId)
+            val remoteStatus = when (updated?.status) {
+                OtpStatus.SENT -> "sent"
+                OtpStatus.FAILED -> "failed"
+                OtpStatus.RETRY_WAIT -> "retrying"
+                else -> null
+            }
+            if (remoteStatus != null && config.supabaseUrl.isNotBlank() && apiKey.isNotBlank()) {
+                supabaseClient.updateCampaignDispatchStatusRemotely(
+                    config = config,
+                    apiKey = apiKey,
+                    dispatchKey = "${entity.campaignId}:${entity.phoneNormalized}",
+                    status = remoteStatus,
+                    errorMessage = updated?.lastError
+                )
+            }
         }
     }
 

@@ -69,6 +69,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.GatewayViewModel
 import com.example.ui.SubscribersViewModel
+import com.example.ui.components.CoordinationSqlGuideDialog
 import com.example.ui.components.RealTestSmsDialog
 import com.example.ui.components.SupabaseSqlGuideDialog
 import com.example.ui.screens.CampaignsScreen
@@ -120,6 +121,7 @@ fun OtpGatewayRootScreen(
     var currentTab by rememberSaveable { mutableStateOf(AppTab.DASHBOARD) }
     var showTestSmsDialog by remember { mutableStateOf(false) }
     var showSqlGuideDialog by remember { mutableStateOf(false) }
+    var showCoordSqlGuideDialog by remember { mutableStateOf(false) }
     var preselectedCampaignIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     BackHandler(enabled = currentTab != AppTab.DASHBOARD) {
@@ -303,13 +305,14 @@ fun OtpGatewayRootScreen(
                             state = subState,
                             preselectedSubscriberIds = preselectedCampaignIds,
                             onConsumePreselection = { preselectedCampaignIds = emptySet() },
-                            onLaunchCampaign = { title, category, messageBody, audience, customIds ->
+                            onLaunchCampaign = { title, category, messageBody, audience, customIds, campaignKey ->
                                 subscribersViewModel.launchCampaign(
                                     title = title,
                                     category = category,
                                     messageBody = messageBody,
                                     audience = audience,
-                                    customSelectedIds = customIds
+                                    customSelectedIds = customIds,
+                                    customCampaignKey = campaignKey
                                 )
                             },
                             onOpenCampaignDetails = subscribersViewModel::openCampaignDetails,
@@ -337,7 +340,8 @@ fun OtpGatewayRootScreen(
                             },
                             onTestConnection = viewModel::testConnection,
                             onSaveSubscriberSettings = subscribersViewModel::saveSubscriberSettings,
-                            onOpenSqlGuide = { showSqlGuideDialog = true }
+                            onOpenSqlGuide = { showSqlGuideDialog = true },
+                            onOpenCoordinationSqlGuide = { showCoordSqlGuideDialog = true }
                         )
                     }
                 }
@@ -363,5 +367,9 @@ fun OtpGatewayRootScreen(
 
     if (showSqlGuideDialog) {
         SupabaseSqlGuideDialog(onDismiss = { showSqlGuideDialog = false })
+    }
+
+    if (showCoordSqlGuideDialog) {
+        CoordinationSqlGuideDialog(onDismiss = { showCoordSqlGuideDialog = false })
     }
 }

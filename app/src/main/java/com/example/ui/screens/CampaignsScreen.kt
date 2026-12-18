@@ -89,7 +89,8 @@ fun CampaignsScreen(
         category: CampaignCategory,
         messageBody: String,
         audience: CampaignAudience,
-        customIds: Set<String>
+        customIds: Set<String>,
+        campaignKey: String?
     ) -> Unit,
     onOpenCampaignDetails: (String) -> Unit,
     onCloseCampaignDetails: () -> Unit,
@@ -98,6 +99,7 @@ fun CampaignsScreen(
 ) {
     var subTab by remember { mutableIntStateOf(0) } // 0 = Compose, 1 = History & Logs
     var title by remember { mutableStateOf("") }
+    var campaignKey by remember { mutableStateOf("") }
     var category by remember { mutableStateOf(CampaignCategory.OFFER) }
     var audience by remember { mutableStateOf(CampaignAudience.ACTIVE_ONLY) }
     var messageBody by remember { mutableStateOf("") }
@@ -186,6 +188,15 @@ fun CampaignsScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("campaign_title_input")
+                            )
+
+                            OutlinedTextField(
+                                value = campaignKey,
+                                onValueChange = { campaignKey = it },
+                                label = { Text("معرّف الحملة الموحد (اختياري لمنع التكرار عبر الأجهزة)") },
+                                placeholder = { Text("مثال: summer-offer-2026") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
                             )
 
                             Text(
@@ -481,9 +492,17 @@ fun CampaignsScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        onLaunchCampaign(title, category, messageBody, audience, customSelectedIds)
+                        onLaunchCampaign(
+                            title,
+                            category,
+                            messageBody,
+                            audience,
+                            customSelectedIds,
+                            campaignKey.takeIf { it.isNotBlank() }
+                        )
                         showPreviewConfirmDialog = false
                         title = ""
+                        campaignKey = ""
                         messageBody = ""
                         subTab = 1
                     },
@@ -777,6 +796,7 @@ private fun CustomSubscriberPickerDialog(
                         ) {
                             Checkbox(
                                 checked = sub.id in picked,
+                                enabled = sub.canReceiveSms,
                                 onCheckedChange = { checked ->
                                     picked = if (checked) picked + sub.id else picked - sub.id
                                 }
@@ -784,10 +804,17 @@ private fun CustomSubscriberPickerDialog(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(sub.name, style = MaterialTheme.typography.bodyMedium)
                                 Text(
-                                    text = "${sub.phoneNormalized ?: sub.phoneRaw} • ${sub.planName}",
+                                    text = "${sub.phoneNormalized ?: sub.phoneRaw.ifBlank { "بدون رقم" }} • ${sub.planName}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                sub.smsBlockReason?.let { reason ->
+                                    Text(
+                                        text = reason,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (sub.isOptedOut) AmberWarning else CrimsonError
+                                    )
+                                }
                             }
                         }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
