@@ -29,6 +29,8 @@ import kotlinx.coroutines.launch
 
 enum class LogFilter(val labelArabic: String) {
     ALL("الكل"),
+    OTP("رموز التحقق"),
+    MARKETING("الحملات والتجديد"),
     SENT("المرسلة"),
     PENDING("المعلقة"),
     FAILED("الفاشلة")
@@ -122,6 +124,8 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         val filtered = allMessages.filter { msg ->
             val matchesFilter = when (filter) {
                 LogFilter.ALL -> true
+                LogFilter.OTP -> msg.messageType == "OTP"
+                LogFilter.MARKETING -> msg.messageType == "RENEWAL" || msg.messageType == "CAMPAIGN"
                 LogFilter.SENT -> msg.status == OtpStatus.SENT
                 LogFilter.PENDING -> msg.status == OtpStatus.PENDING ||
                     msg.status == OtpStatus.SENDING ||
@@ -132,7 +136,9 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
             val matchesQuery = q.isEmpty() ||
                 msg.phoneNormalized.contains(q, ignoreCase = true) ||
                 msg.phoneRaw.contains(q, ignoreCase = true) ||
-                msg.otpCode.contains(q, ignoreCase = true)
+                msg.otpCode.contains(q, ignoreCase = true) ||
+                (msg.recipientName?.contains(q, ignoreCase = true) == true) ||
+                msg.messageBody.contains(q, ignoreCase = true)
             matchesFilter && matchesQuery
         }
 

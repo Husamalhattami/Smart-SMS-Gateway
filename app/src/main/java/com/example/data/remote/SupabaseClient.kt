@@ -285,6 +285,108 @@ class SupabaseClient(
         }
     }
 
+    fun validateSubscribersConfig(config: GatewayConfig): String? {
+        val baseErr = validateBaseUrlOnly(config.supabaseUrl)
+        if (baseErr != null) return baseErr
+
+        val identifierRegex = Regex("^[a-zA-Z_][a-zA-Z0-9_]*$")
+        if (!identifierRegex.matches(config.subscribersTableName)) return "اسم جدول المشتركين غير صالح"
+        if (!identifierRegex.matches(config.subNameColumn)) return "اسم عمود اسم المشترك غير صالح"
+        if (!identifierRegex.matches(config.subPhoneColumn)) return "اسم عمود هاتف المشترك غير صالح"
+        if (!identifierRegex.matches(config.subPlanColumn)) return "اسم عمود الباقة غير صالح"
+        if (!identifierRegex.matches(config.subStartDateColumn)) return "اسم عمود تاريخ الاشتراك غير صالح"
+        if (!identifierRegex.matches(config.subEndDateColumn)) return "اسم عمود تاريخ الانتهاء غير صالح"
+        if (!identifierRegex.matches(config.subOptOutColumn)) return "اسم عمود إلغاء الاشتراك غير صالح"
+
+        val selectRegex = Regex("^[a-zA-Z0-9_*,():.\\s-]+$")
+        if (!selectRegex.matches(config.subSelectQuery)) return "صيغة استعلام select غير صالحة"
+        return null
+    }
+
+    private fun validateBaseUrlOnly(rawInput: String): String? {
+        val rawUrl = rawInput.trim()
+        if (rawUrl.isBlank()) return "يرجى إدخال رابط مشروع Supabase"
+        if (!rawUrl.startsWith("https://", ignoreCase = true)) {
+            return "يجب أن يبدأ رابط Supabase ببروتوكول HTTPS الآمن (https://)"
+        }
+        val parsed = rawUrl.toHttpUrlOrNull()
+            ?: return "صيغة رابط Supabase غير صحيحة"
+
+        val host = parsed.host.lowercase()
+        if (host == "localhost" || host == "127.0.0.1" || host == "::1" ||
+            host.startsWith("10.") || host.startsWith("192.168.") || host == "169.254.169.254"
+        ) {
+            return "لا يُسمح باستخدام عناوين محلية أو داخلية غير آمنة"
+        }
+        val isPrivate172 = runCatching {
+            val addr = InetAddress.getByName(host)
+            addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress
+        }.getOrDefault(false)
+        if (isPrivate172 && !host.contains(".")) {
+            return "عنوان الخادم غير مسموح به"
+        }
+        return null
+    }
+
+    /**
+     * Read-only GET query against existing subscriber/subscription tables in Supabase.
+     * Never modifies or deletes user records.
+     */
+    suspend fun fetchSubscribers(
+        config: GatewayConfig,
+        apiKey: String,
+        limit: Int = 1000,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Result<List<SubscriberInfo>> = withContext(Dispatchers.IO) {
+        validateSubscribersConfig(config)?.let {
+            return@withContext Result.failure(IllegalArgumentException(it))
+        }
+        if (apiKey.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("يرجى إدخال مفتاح Supabase API أولاً"))
+        }
+
+        val baseUrl = config.supabaseUrl.trim().trimEnd('/').toHttpUrlOrNull()
+            ?: return@withContext Result.failure(IllegalArgumentException("رابط Supabase غير صالح"))
+
+        val url = baseUrl.newBuilder()
+            .addPathSegment("rest")
+            .addPathSegment("v1")
+            .addPathSegment(config.subscribersTableName)
+            .addQueryParameter("select", config.subSelectQuery.ifBlank { "*" })
+            .addQueryParameter("limit", limit.toString())
+            .build()
+
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .header("apikey", apiKey)
+            .header("Authorization", "Bearer $apiKey")
+            .header("Accept", "application/json")
+            .build()
+
+        runCatching {
+            okHttpClient.newCall(request).execute().use { response ->
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IllegalStateException(mapHttpError(response.code, bodyStr))
+                }
+                val rows = listAdapter.fromJson(bodyStr).orEmpty()
+                rows.mapNotNull { row ->
+                    SubscriptionDateParser.fromRawRow(
+                        row = row,
+                        nameCol = config.subNameColumn,
+                        phoneCol = config.subPhoneColumn,
+                        planCol = config.subPlanColumn,
+                        startCol = config.subStartDateColumn,
+                        endCol = config.subEndDateColumn,
+                        optOutCol = config.subOptOutColumn,
+                        nowMillis = nowMillis
+                    )
+                }
+            }
+        }
+    }
+
     private fun normalizeId(value: Any): String {
         return when (value) {
             is Double -> {

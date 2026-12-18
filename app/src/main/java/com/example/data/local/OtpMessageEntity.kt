@@ -4,12 +4,19 @@ import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
+enum class SmsMessageType {
+    OTP,
+    RENEWAL,
+    CAMPAIGN
+}
+
 @Entity(
     tableName = "otp_messages",
     indices = [
         Index(value = ["remoteId"], unique = true),
         Index(value = ["status", "nextRetryAt"]),
-        Index(value = ["createdAt"])
+        Index(value = ["createdAt"]),
+        Index(value = ["campaignId", "phoneNormalized"], unique = true)
     ]
 )
 data class OtpMessageEntity(
@@ -32,7 +39,10 @@ data class OtpMessageEntity(
     val updatedAt: Long = System.currentTimeMillis(),
     val sentAt: Long? = null,
     val deliveredAt: Long? = null,
-    val nextRetryAt: Long? = null
+    val nextRetryAt: Long? = null,
+    val messageType: String = SmsMessageType.OTP.name,
+    val campaignId: String? = null,
+    val recipientName: String? = null
 )
 
 data class MessageCounts(

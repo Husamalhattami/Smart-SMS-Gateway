@@ -68,7 +68,7 @@ fun LogsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "سجل رسائل التحقق (${state.filteredMessages.size})",
+                    text = "سجل الرسائل (${state.filteredMessages.size})",
                     style = MaterialTheme.typography.titleLarge
                 )
                 if (state.counts.sentCount > 0) {
@@ -90,7 +90,7 @@ fun LogsScreen(
             OutlinedTextField(
                 value = state.searchQuery,
                 onValueChange = onSearchChanged,
-                placeholder = { Text("ابحث برقم الهاتف أو رمز التحقق...") },
+                placeholder = { Text("ابحث بالاسم أو رقم الهاتف أو نص الرسالة...") },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 trailingIcon = {
                     if (state.searchQuery.isNotEmpty()) {

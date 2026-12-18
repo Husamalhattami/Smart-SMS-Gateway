@@ -13,6 +13,12 @@ interface OtpMessageDao {
     @Query("SELECT * FROM otp_messages ORDER BY createdAt DESC")
     fun observeAllMessages(): Flow<List<OtpMessageEntity>>
 
+    @Query("SELECT * FROM otp_messages WHERE campaignId = :campaignId ORDER BY createdAt DESC")
+    fun observeMessagesByCampaign(campaignId: String): Flow<List<OtpMessageEntity>>
+
+    @Query("SELECT * FROM otp_messages WHERE messageType IN ('RENEWAL', 'CAMPAIGN') ORDER BY createdAt DESC")
+    fun observeMarketingAndRenewalMessages(): Flow<List<OtpMessageEntity>>
+
     @Query(
         """
         SELECT 
@@ -41,6 +47,9 @@ interface OtpMessageDao {
     @Query("SELECT * FROM otp_messages WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): OtpMessageEntity?
 
+    @Query("SELECT EXISTS(SELECT 1 FROM otp_messages WHERE campaignId = :campaignId AND phoneNormalized = :phoneNormalized)")
+    suspend fun existsInCampaign(campaignId: String, phoneNormalized: String): Boolean
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIfAbsent(entity: OtpMessageEntity): Long
 
@@ -56,7 +65,7 @@ interface OtpMessageDao {
         LIMIT :limit
         """
     )
-    suspend fun getDueMessages(now: Long, limit: Int = 10): List<OtpMessageEntity>
+    suspend fun getDueMessages(now: Long, limit: Int = 20): List<OtpMessageEntity>
 
     @Query(
         """

@@ -25,6 +25,8 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.SimCard
 import androidx.compose.material.icons.filled.Storage
@@ -100,6 +102,17 @@ fun SettingsScreen(
         messageColumn: String,
         statusColumn: String
     ) -> Unit,
+    onSaveSubscriberSettings: (
+        subscribersTableName: String,
+        nameColumn: String,
+        phoneColumn: String,
+        planColumn: String,
+        startDateColumn: String,
+        endDateColumn: String,
+        optOutColumn: String,
+        selectQuery: String,
+        renewalTemplate: String
+    ) -> Unit,
     onOpenSqlGuide: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -116,6 +129,17 @@ fun SettingsScreen(
     var smsTemplate by remember { mutableStateOf(state.config.smsTemplate) }
     var autoStartOnBoot by remember { mutableStateOf(state.config.autoStartOnBoot) }
     var showAdvancedColumns by remember { mutableStateOf(false) }
+
+    var subscribersTableName by remember { mutableStateOf(state.config.subscribersTableName) }
+    var subSelectQuery by remember { mutableStateOf(state.config.subSelectQuery) }
+    var subNameColumn by remember { mutableStateOf(state.config.subNameColumn) }
+    var subPhoneColumn by remember { mutableStateOf(state.config.subPhoneColumn) }
+    var subPlanColumn by remember { mutableStateOf(state.config.subPlanColumn) }
+    var subStartDateColumn by remember { mutableStateOf(state.config.subStartDateColumn) }
+    var subEndDateColumn by remember { mutableStateOf(state.config.subEndDateColumn) }
+    var subOptOutColumn by remember { mutableStateOf(state.config.subOptOutColumn) }
+    var renewalTemplate by remember { mutableStateOf(state.config.renewalTemplate) }
+    var showSubColumns by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.config.supabaseUrl) {
         if (supabaseUrl.isBlank() && state.config.supabaseUrl.isNotBlank()) {
@@ -535,7 +559,188 @@ fun SettingsScreen(
                     }
                 }
 
-                // 4. Transparent Android Background & SMS Limitations Card
+                // 4. Subscribers & Smart Worker Account Integration Card
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.People,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "ربط مشتركي «حساب العامل الذكي»",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                        }
+
+                        Surface(
+                            color = EmeraldVibrant.copy(alpha = 0.1f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, EmeraldVibrant.copy(alpha = 0.3f))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Lock,
+                                    contentDescription = null,
+                                    tint = EmeraldVibrant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "استعلام قراءة فقط (GET): يجلب بيانات الاشتراكات الحقيقية دون تعديل أو حذف أي سجل.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = subscribersTableName,
+                            onValueChange = { subscribersTableName = it },
+                            label = { Text("اسم جدول المشتركين / الاشتراكات في Supabase") },
+                            placeholder = { Text("subscribers أو subscriptions") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("subscribers_table_input")
+                        )
+
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            OutlinedTextField(
+                                value = subSelectQuery,
+                                onValueChange = { subSelectQuery = it },
+                                label = { Text("PostgREST select query") },
+                                placeholder = { Text("* أو *,plans(name)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showSubColumns = !showSubColumns }
+                                .padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "تخصيص أسماء أعمدة جدول المشتركين",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Icon(
+                                imageVector = if (showSubColumns) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+
+                        AnimatedVisibility(visible = showSubColumns) {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = subNameColumn,
+                                        onValueChange = { subNameColumn = it },
+                                        label = { Text("عمود الاسم") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedTextField(
+                                        value = subPhoneColumn,
+                                        onValueChange = { subPhoneColumn = it },
+                                        label = { Text("عمود الهاتف") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = subPlanColumn,
+                                        onValueChange = { subPlanColumn = it },
+                                        label = { Text("عمود الباقة") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedTextField(
+                                        value = subOptOutColumn,
+                                        onValueChange = { subOptOutColumn = it },
+                                        label = { Text("عمود إلغاء التسويق") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = subStartDateColumn,
+                                        onValueChange = { subStartDateColumn = it },
+                                        label = { Text("تاريخ الاشتراك") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedTextField(
+                                        value = subEndDateColumn,
+                                        onValueChange = { subEndDateColumn = it },
+                                        label = { Text("تاريخ الانتهاء") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = renewalTemplate,
+                            onValueChange = { renewalTemplate = it },
+                            label = { Text("نص رسالة تنبيه تجديد الاشتراك الافتراضي") },
+                            minLines = 4,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Button(
+                            onClick = {
+                                onSaveSubscriberSettings(
+                                    subscribersTableName,
+                                    subNameColumn,
+                                    subPhoneColumn,
+                                    subPlanColumn,
+                                    subStartDateColumn,
+                                    subEndDateColumn,
+                                    subOptOutColumn,
+                                    subSelectQuery,
+                                    renewalTemplate
+                                )
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                                .testTag("save_subscriber_settings_button"),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("حفظ وتحديث المشتركين", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                }
+
+                // 5. Transparent Android Background & SMS Limitations Card
                 AndroidLimitationsCard()
             }
         }

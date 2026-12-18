@@ -105,7 +105,11 @@ class OtpGatewayService : Service() {
                 val counts = app.database.otpMessageDao().getCountsSnapshot()
                 updateNotification(counts)
 
-                val delayMs = config.pollIntervalSeconds.coerceIn(5, 300) * 1000L
+                val delayMs = if (counts.pendingCount > 0) {
+                    2_000L
+                } else {
+                    config.pollIntervalSeconds.coerceIn(5, 300) * 1000L
+                }
                 val currentSignal = CompletableDeferred<Unit>()
                 wakeSignal = currentSignal
                 withTimeoutOrNull(delayMs) {

@@ -44,7 +44,9 @@ class OtpGatewayApp : Application() {
             secretStorage = secretStorage,
             supabaseClient = supabaseClient,
             smsDispatcher = smsDispatcher,
-            simCardManager = simCardManager
+            simCardManager = simCardManager,
+            campaignDao = database.campaignDao(),
+            optOutDao = database.optOutDao()
         )
         createNotificationChannel()
     }

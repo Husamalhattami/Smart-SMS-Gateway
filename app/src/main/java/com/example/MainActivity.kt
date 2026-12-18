@@ -20,11 +20,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -55,6 +59,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -63,11 +68,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.GatewayViewModel
+import com.example.ui.SubscribersViewModel
 import com.example.ui.components.RealTestSmsDialog
 import com.example.ui.components.SupabaseSqlGuideDialog
+import com.example.ui.screens.CampaignsScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.SubscribersScreen
 import com.example.ui.theme.OtpGatewayTheme
 
 enum class AppTab(
@@ -77,6 +85,8 @@ enum class AppTab(
     val tag: String
 ) {
     DASHBOARD("الرئيسية", Icons.Filled.Dashboard, Icons.Outlined.Dashboard, "tab_dashboard"),
+    SUBSCRIBERS("المشتركون", Icons.Filled.People, Icons.Outlined.People, "tab_subscribers"),
+    CAMPAIGNS("الحملات", Icons.Filled.Campaign, Icons.Outlined.Campaign, "tab_campaigns"),
     LOGS("السجل", Icons.Filled.History, Icons.Outlined.History, "tab_logs"),
     SETTINGS("الإعدادات", Icons.Filled.Settings, Icons.Outlined.Settings, "tab_settings")
 }
@@ -98,9 +108,11 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OtpGatewayRootScreen(
-    viewModel: GatewayViewModel = viewModel()
+    viewModel: GatewayViewModel = viewModel(),
+    subscribersViewModel: SubscribersViewModel = viewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val subState by subscribersViewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -108,6 +120,7 @@ fun OtpGatewayRootScreen(
     var currentTab by rememberSaveable { mutableStateOf(AppTab.DASHBOARD) }
     var showTestSmsDialog by remember { mutableStateOf(false) }
     var showSqlGuideDialog by remember { mutableStateOf(false) }
+    var preselectedCampaignIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     BackHandler(enabled = currentTab != AppTab.DASHBOARD) {
         currentTab = AppTab.DASHBOARD
@@ -117,6 +130,7 @@ fun OtpGatewayRootScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshEnvironment()
+                subscribersViewModel.refreshSims()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -125,6 +139,12 @@ fun OtpGatewayRootScreen(
 
     LaunchedEffect(Unit) {
         viewModel.snackbarEvents.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        subscribersViewModel.snackbarEvents.collect { msg ->
             snackbarHostState.showSnackbar(msg)
         }
     }
@@ -199,7 +219,14 @@ fun OtpGatewayRootScreen(
                                         )
                                     }
                                 },
-                                label = { Text(tab.titleArabic) }
+                                label = {
+                                    Text(
+                                        text = tab.titleArabic,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             )
                         }
                     }
@@ -225,7 +252,7 @@ fun OtpGatewayRootScreen(
                                         contentDescription = tab.titleArabic
                                     )
                                 },
-                                label = { Text(tab.titleArabic) }
+                                label = { Text(tab.titleArabic, maxLines = 1) }
                             )
                         }
                     }
@@ -252,6 +279,44 @@ fun OtpGatewayRootScreen(
                             onDeleteMessage = viewModel::deleteMessage
                         )
 
+                        AppTab.SUBSCRIBERS -> SubscribersScreen(
+                            state = subState,
+                            onRefresh = { subscribersViewModel.refreshSubscribers(silentIfUnconfigured = false) },
+                            onSearchChanged = subscribersViewModel::setSearchQuery,
+                            onStatusFilterChanged = subscribersViewModel::setStatusFilter,
+                            onWindowFilterChanged = subscribersViewModel::setExpiryWindowFilter,
+                            onToggleSelect = subscribersViewModel::toggleSelectSubscriber,
+                            onSelectAllVisible = subscribersViewModel::selectAllVisible,
+                            onClearSelection = subscribersViewModel::clearSelection,
+                            onToggleOptOut = subscribersViewModel::toggleOptOut,
+                            onSendSingleRenewal = subscribersViewModel::sendSingleRenewal,
+                            onSendBatchRenewal = subscribersViewModel::sendBatchRenewal,
+                            onOpenCampaignForSelected = { ids ->
+                                preselectedCampaignIds = ids
+                                subscribersViewModel.clearSelection()
+                                currentTab = AppTab.CAMPAIGNS
+                            },
+                            onOpenSettings = { currentTab = AppTab.SETTINGS }
+                        )
+
+                        AppTab.CAMPAIGNS -> CampaignsScreen(
+                            state = subState,
+                            preselectedSubscriberIds = preselectedCampaignIds,
+                            onConsumePreselection = { preselectedCampaignIds = emptySet() },
+                            onLaunchCampaign = { title, category, messageBody, audience, customIds ->
+                                subscribersViewModel.launchCampaign(
+                                    title = title,
+                                    category = category,
+                                    messageBody = messageBody,
+                                    audience = audience,
+                                    customSelectedIds = customIds
+                                )
+                            },
+                            onOpenCampaignDetails = subscribersViewModel::openCampaignDetails,
+                            onCloseCampaignDetails = subscribersViewModel::closeCampaignDetails,
+                            onRetryMessage = subscribersViewModel::retryMessage
+                        )
+
                         AppTab.LOGS -> LogsScreen(
                             state = state,
                             onFilterSelected = viewModel::setFilter,
@@ -266,8 +331,12 @@ fun OtpGatewayRootScreen(
                             initialApiKey = remember { viewModel.getStoredApiKey() },
                             onSelectSim = viewModel::selectSim,
                             onRequestPhoneState = { phoneStateLauncher.launch(Manifest.permission.READ_PHONE_STATE) },
-                            onSaveSettings = viewModel::saveSettings,
+                            onSaveSettings = { url, key, table, phoneCol, codeCol, msgCol, statusCol, poll, retries, tpl, boot ->
+                                viewModel.saveSettings(url, key, table, phoneCol, codeCol, msgCol, statusCol, poll, retries, tpl, boot)
+                                subscribersViewModel.refreshSubscribers(silentIfUnconfigured = true)
+                            },
                             onTestConnection = viewModel::testConnection,
+                            onSaveSubscriberSettings = subscribersViewModel::saveSubscriberSettings,
                             onOpenSqlGuide = { showSqlGuideDialog = true }
                         )
                     }

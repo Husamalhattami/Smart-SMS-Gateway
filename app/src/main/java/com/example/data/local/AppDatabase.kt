@@ -6,6 +6,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 class OtpTypeConverters {
     @TypeConverter
@@ -17,17 +19,55 @@ class OtpTypeConverters {
 }
 
 @Database(
-    entities = [OtpMessageEntity::class],
-    version = 1,
+    entities = [OtpMessageEntity::class, CampaignEntity::class, OptOutEntity::class],
+    version = 2,
     exportSchema = false
 )
 @TypeConverters(OtpTypeConverters::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun otpMessageDao(): OtpMessageDao
+    abstract fun campaignDao(): CampaignDao
+    abstract fun optOutDao(): OptOutDao
 
     companion object {
         @Volatile
         private var INSTANCE: AppDatabase? = null
+
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE otp_messages ADD COLUMN messageType TEXT NOT NULL DEFAULT 'OTP'")
+                db.execSQL("ALTER TABLE otp_messages ADD COLUMN campaignId TEXT")
+                db.execSQL("ALTER TABLE otp_messages ADD COLUMN recipientName TEXT")
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS index_otp_messages_campaignId_phoneNormalized ON otp_messages (campaignId, phoneNormalized)"
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS campaigns (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        messageBody TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        targetAudienceLabel TEXT NOT NULL,
+                        totalRecipients INTEGER NOT NULL,
+                        skippedOptOutCount INTEGER NOT NULL,
+                        skippedDuplicateOrInvalidCount INTEGER NOT NULL,
+                        createdAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS sms_opt_outs (
+                        phoneNormalized TEXT NOT NULL PRIMARY KEY,
+                        subscriberName TEXT NOT NULL,
+                        reason TEXT,
+                        optedOutAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -35,7 +75,10 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "otp_sms_gateway.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

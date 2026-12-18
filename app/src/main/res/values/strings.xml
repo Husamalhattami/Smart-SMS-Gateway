@@ -4,6 +4,8 @@
 
     <!-- Navigation -->
     <string name="nav_dashboard">الرئيسية</string>
+    <string name="nav_subscribers">المشتركون</string>
+    <string name="nav_campaigns">الحملات</string>
     <string name="nav_logs">السجل</string>
     <string name="nav_settings">الإعدادات</string>
 

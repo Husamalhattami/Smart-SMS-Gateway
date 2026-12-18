@@ -1,15 +1,23 @@
 package com.example.sms
 
 import android.app.Activity
+import com.example.data.local.CampaignCategory
+import com.example.data.local.CampaignDao
+import com.example.data.local.CampaignEntity
 import com.example.data.local.GatewayConfig
 import com.example.data.local.GatewayPreferences
+import com.example.data.local.OptOutDao
 import com.example.data.local.OtpMessageDao
 import com.example.data.local.OtpMessageEntity
 import com.example.data.local.OtpStatus
 import com.example.data.local.SecretStorage
+import com.example.data.local.SmsMessageType
+import com.example.data.remote.SubscriberInfo
+import com.example.data.remote.SubscriptionDateParser
 import com.example.data.remote.SupabaseClient
 import com.example.util.PhoneNormalizationResult
 import com.example.util.PhoneNumberNormalizer
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,6 +37,14 @@ data class CycleSummary(
     val error: String? = null
 )
 
+data class CampaignDispatchSummary(
+    val campaignId: String,
+    val queuedCount: Int,
+    val skippedOptOutCount: Int,
+    val skippedInvalidOrDuplicateCount: Int,
+    val dispatchedNowCount: Int
+)
+
 class OtpGatewayEngine(
     private val dao: OtpMessageDao,
     private val preferences: GatewayPreferences,
@@ -36,7 +52,10 @@ class OtpGatewayEngine(
     private val supabaseClient: SupabaseClient,
     private val smsDispatcher: SmsDispatcher,
     private val simCardManager: SimCardManager,
-    private val clock: () -> Long = { System.currentTimeMillis() }
+    private val campaignDao: CampaignDao? = null,
+    private val optOutDao: OptOutDao? = null,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val batchPaceDelayMs: Long = 350L
 ) {
     private val cycleMutex = Mutex()
 
@@ -57,7 +76,7 @@ class OtpGatewayEngine(
             // 2. Push any unsynced local outcomes to Supabase
             val syncedBack = syncUnsyncedStatuses(config, apiKey)
 
-            // 3. Pull pending requests from Supabase if configured
+            // 3. Pull pending OTP requests from Supabase if configured
             var fetched = 0
             var fetchError: String? = null
             if (config.supabaseUrl.isNotBlank() && apiKey.isNotBlank()) {
@@ -88,7 +107,7 @@ class OtpGatewayEngine(
                 }
             }
 
-            // 4. Dispatch due local messages (PENDING or RETRY_WAIT whose backoff elapsed)
+            // 4. Dispatch due local messages (OTP + Renewal + Campaign)
             val dispatched = processDueQueue(config, now)
 
             // 5. Sync again if any immediate validation/permission errors occurred
@@ -102,6 +121,208 @@ class OtpGatewayEngine(
             )
         } finally {
             _isSyncing.value = false
+        }
+    }
+
+    /**
+     * Enqueues and dispatches a marketing campaign or batch renewal via the real SIM SMS gateway.
+     * - Respects both Supabase & local marketing opt-out flags.
+     * - Strictly prevents duplicate SMS to the same phone number within a single campaign.
+     */
+    suspend fun enqueueAndDispatchCampaign(
+        title: String,
+        category: CampaignCategory,
+        messageTemplate: String,
+        targetAudienceLabel: String,
+        subscribers: List<SubscriberInfo>,
+        respectOptOut: Boolean = true
+    ): Result<CampaignDispatchSummary> = cycleMutex.withLock {
+        if (title.isBlank()) {
+            return@withLock Result.failure(IllegalArgumentException("يرجى إدخال عنوان الحملة"))
+        }
+        if (messageTemplate.isBlank()) {
+            return@withLock Result.failure(IllegalArgumentException("يرجى كتابة نص الرسالة"))
+        }
+        if (!smsDispatcher.hasSendSmsPermission()) {
+            return@withLock Result.failure(SecurityException("صلاحية إرسال الرسائل (SEND_SMS) غير ممنوحة"))
+        }
+
+        val now = clock()
+        val config = preferences.configFlow.first()
+        val campaignId = "camp-${UUID.randomUUID()}"
+        val localOptOuts = optOutDao?.getAllOptedOutPhones()?.toSet().orEmpty()
+        val seenPhones = mutableSetOf<String>()
+        val simLabel = simCardManager.resolveSimLabel(config.selectedSubscriptionId)
+
+        var queuedCount = 0
+        var skippedOptOut = 0
+        var skippedInvalidOrDup = 0
+
+        val msgType = if (category == CampaignCategory.RENEWAL) {
+            SmsMessageType.RENEWAL.name
+        } else {
+            SmsMessageType.CAMPAIGN.name
+        }
+
+        for (sub in subscribers) {
+            val normalizedPhone = sub.phoneNormalized ?: when (val norm = PhoneNumberNormalizer.normalize(sub.phoneRaw)) {
+                is PhoneNormalizationResult.Valid -> norm.e164
+                is PhoneNormalizationResult.Invalid -> null
+            }
+
+            if (normalizedPhone == null) {
+                skippedInvalidOrDup++
+                continue
+            }
+
+            val optedOut = sub.remoteOptOut || sub.localOptOut || normalizedPhone in localOptOuts
+            if (respectOptOut && optedOut) {
+                skippedOptOut++
+                continue
+            }
+
+            // Enforce single message per phone within the same campaign
+            if (!seenPhones.add(normalizedPhone) || dao.existsInCampaign(campaignId, normalizedPhone)) {
+                skippedInvalidOrDup++
+                continue
+            }
+
+            val renderedBody = SubscriptionDateParser.renderSubscriberMessage(messageTemplate, sub)
+            val entity = OtpMessageEntity(
+                id = "${campaignId}-${normalizedPhone}",
+                remoteId = null,
+                phoneRaw = sub.phoneRaw,
+                phoneNormalized = normalizedPhone,
+                otpCode = "-",
+                messageBody = renderedBody,
+                status = OtpStatus.PENDING,
+                maxRetries = config.maxRetries,
+                simSubscriptionId = config.selectedSubscriptionId,
+                simLabel = simLabel,
+                syncedToSupabase = true,
+                createdAt = now,
+                updatedAt = now,
+                messageType = msgType,
+                campaignId = campaignId,
+                recipientName = sub.name
+            )
+            val insertedRow = dao.insertIfAbsent(entity)
+            if (insertedRow != -1L) {
+                queuedCount++
+            } else {
+                skippedInvalidOrDup++
+            }
+        }
+
+        if (queuedCount == 0) {
+            return@withLock Result.failure(
+                IllegalStateException(
+                    when {
+                        skippedOptOut > 0 -> "جميع المشتركين المحددين ألغوا استقبال الرسائل التسويقية أو أرقامهم غير صالحة"
+                        else -> "لا يوجد مستلمون بأرقام صالحة لإرسال الحملة"
+                    }
+                )
+            )
+        }
+
+        campaignDao?.insert(
+            CampaignEntity(
+                id = campaignId,
+                title = title.trim(),
+                messageBody = messageTemplate.trim(),
+                category = category.name,
+                targetAudienceLabel = targetAudienceLabel,
+                totalRecipients = queuedCount,
+                skippedOptOutCount = skippedOptOut,
+                skippedDuplicateOrInvalidCount = skippedInvalidOrDup,
+                createdAt = now
+            )
+        )
+
+        val dispatchedNow = processDueQueue(config, now)
+
+        Result.success(
+            CampaignDispatchSummary(
+                campaignId = campaignId,
+                queuedCount = queuedCount,
+                skippedOptOutCount = skippedOptOut,
+                skippedInvalidOrDuplicateCount = skippedInvalidOrDup,
+                dispatchedNowCount = dispatchedNow
+            )
+        )
+    }
+
+    suspend fun sendSingleRenewalSms(
+        subscriber: SubscriberInfo,
+        messageTemplate: String
+    ): Result<String> = cycleMutex.withLock {
+        if (!smsDispatcher.hasSendSmsPermission()) {
+            return@withLock Result.failure(SecurityException("صلاحية إرسال الرسائل (SEND_SMS) غير ممنوحة"))
+        }
+
+        val normalizedPhone = subscriber.phoneNormalized
+            ?: when (val norm = PhoneNumberNormalizer.normalize(subscriber.phoneRaw)) {
+                is PhoneNormalizationResult.Valid -> norm.e164
+                is PhoneNormalizationResult.Invalid -> {
+                    return@withLock Result.failure(IllegalArgumentException(norm.reasonArabic))
+                }
+            }
+
+        val localOptOuts = optOutDao?.getAllOptedOutPhones()?.toSet().orEmpty()
+        if (subscriber.isOptedOut || normalizedPhone in localOptOuts) {
+            return@withLock Result.failure(
+                IllegalStateException("هذا المشترك (${subscriber.name}) طلب عدم استقبال الرسائل")
+            )
+        }
+
+        val now = clock()
+        val config = preferences.configFlow.first()
+        val simLabel = simCardManager.resolveSimLabel(config.selectedSubscriptionId)
+        val renderedBody = SubscriptionDateParser.renderSubscriberMessage(messageTemplate, subscriber)
+        val id = "renewal-${UUID.randomUUID()}"
+
+        val entity = OtpMessageEntity(
+            id = id,
+            remoteId = null,
+            phoneRaw = subscriber.phoneRaw,
+            phoneNormalized = normalizedPhone,
+            otpCode = "-",
+            messageBody = renderedBody,
+            status = OtpStatus.SENDING,
+            maxRetries = config.maxRetries,
+            simSubscriptionId = config.selectedSubscriptionId,
+            simLabel = simLabel,
+            smsDispatched = true,
+            syncedToSupabase = true,
+            createdAt = now,
+            updatedAt = now,
+            messageType = SmsMessageType.RENEWAL.name,
+            campaignId = null,
+            recipientName = subscriber.name
+        )
+        dao.insertIfAbsent(entity)
+
+        return@withLock when (
+            val result = smsDispatcher.sendSms(
+                localMessageId = id,
+                destinationE164 = normalizedPhone,
+                body = renderedBody,
+                subscriptionId = config.selectedSubscriptionId
+            )
+        ) {
+            is ImmediateDispatchResult.DispatchedToModem -> {
+                Result.success("تم إرسال رسالة التجديد إلى ${subscriber.name} ($normalizedPhone)")
+            }
+            is ImmediateDispatchResult.FailedImmediately -> {
+                dao.update(
+                    entity.copy(
+                        status = OtpStatus.FAILED,
+                        lastError = result.reasonArabic,
+                        updatedAt = clock()
+                    )
+                )
+                Result.failure(IllegalStateException(result.reasonArabic))
+            }
         }
     }
 
@@ -177,7 +398,7 @@ class OtpGatewayEngine(
     }
 
     private suspend fun processDueQueue(config: GatewayConfig, now: Long): Int {
-        val due = dao.getDueMessages(now)
+        val due = dao.getDueMessages(now, limit = 25)
         if (due.isEmpty()) return 0
 
         if (!smsDispatcher.hasSendSmsPermission()) {
@@ -193,11 +414,14 @@ class OtpGatewayEngine(
         }
 
         var count = 0
-        for (item in due) {
-            // Double-guard against duplicate dispatch
+        for ((index, item) in due.withIndex()) {
             val fresh = dao.getById(item.id) ?: continue
             if (fresh.status == OtpStatus.SENT || fresh.status == OtpStatus.SENDING) continue
             if (fresh.smsDispatched && fresh.status == OtpStatus.PENDING) continue
+
+            if (index > 0 && batchPaceDelayMs > 0L) {
+                delay(batchPaceDelayMs)
+            }
 
             val subId = config.selectedSubscriptionId
             val simLabel = simCardManager.resolveSimLabel(subId)
@@ -255,7 +479,7 @@ class OtpGatewayEngine(
                     sentAt = now,
                     updatedAt = now,
                     nextRetryAt = null,
-                    syncedToSupabase = false
+                    syncedToSupabase = entity.remoteId == null
                 )
             )
         } else {
@@ -264,10 +488,11 @@ class OtpGatewayEngine(
             applyFailure(entity, reason, permanent, now)
         }
 
-        // Immediately sync outcome to Supabase
-        val config = preferences.configFlow.first()
-        val apiKey = secretStorage.getSupabaseApiKey()
-        syncUnsyncedStatuses(config, apiKey)
+        if (entity.remoteId != null) {
+            val config = preferences.configFlow.first()
+            val apiKey = secretStorage.getSupabaseApiKey()
+            syncUnsyncedStatuses(config, apiKey)
+        }
     }
 
     suspend fun handleDeliveredBroadcast(messageId: String, resultCode: Int) {
@@ -358,7 +583,7 @@ class OtpGatewayEngine(
                 lastError = null,
                 nextRetryAt = null,
                 updatedAt = now,
-                syncedToSupabase = false
+                syncedToSupabase = entity.remoteId == null
             )
         )
     }
@@ -394,7 +619,7 @@ class OtpGatewayEngine(
                     smsDispatched = false,
                     nextRetryAt = now + delayMs,
                     updatedAt = now,
-                    syncedToSupabase = false
+                    syncedToSupabase = entity.remoteId == null
                 )
             )
         } else {
@@ -405,7 +630,7 @@ class OtpGatewayEngine(
                     lastError = reason,
                     nextRetryAt = null,
                     updatedAt = now,
-                    syncedToSupabase = false
+                    syncedToSupabase = entity.remoteId == null
                 )
             )
         }
@@ -447,9 +672,9 @@ class OtpGatewayEngine(
 
         fun computeBackoffMillis(attempt: Int): Long {
             return when (attempt) {
-                1 -> 30_000L       // 30 seconds
-                2 -> 120_000L      // 2 minutes
-                else -> 300_000L   // 5 minutes
+                1 -> 30_000L
+                2 -> 120_000L
+                else -> 300_000L
             }
         }
 

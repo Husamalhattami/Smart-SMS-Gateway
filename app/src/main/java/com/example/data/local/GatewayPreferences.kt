@@ -33,8 +33,23 @@ data class GatewayConfig(
     val autoStartOnBoot: Boolean = true,
     val deviceId: String = "",
     val lastSyncAt: Long = 0L,
-    val lastSyncError: String? = null
-)
+    val lastSyncError: String? = null,
+    // Subscribers read-only mapping for «حساب العامل الذكي»
+    val subscribersTableName: String = "subscribers",
+    val subNameColumn: String = "full_name",
+    val subPhoneColumn: String = "phone",
+    val subPlanColumn: String = "plan_name",
+    val subStartDateColumn: String = "subscription_start",
+    val subEndDateColumn: String = "subscription_end",
+    val subOptOutColumn: String = "marketing_opt_out",
+    val subSelectQuery: String = "*",
+    val renewalTemplate: String = DEFAULT_RENEWAL_TEMPLATE
+) {
+    companion object {
+        const val DEFAULT_RENEWAL_TEMPLATE =
+            "مرحبًا بك 🌟\nنود إشعارك بأن باقتك الحالية في تطبيق حساب العامل الذكي قاربت على الانتهاء.\nيرجى تجديد باقتك قبل انتهاء صلاحيتها لضمان استمرار الاستفادة من خدمات التطبيق دون انقطاع.\nشكرًا لثقتك بنا ❤️"
+    }
+}
 
 class GatewayPreferences(private val context: Context) {
 
@@ -54,6 +69,16 @@ class GatewayPreferences(private val context: Context) {
         val DEVICE_ID = stringPreferencesKey("device_id")
         val LAST_SYNC_AT = longPreferencesKey("last_sync_at")
         val LAST_SYNC_ERROR = stringPreferencesKey("last_sync_error")
+
+        val SUBSCRIBERS_TABLE = stringPreferencesKey("subscribers_table")
+        val SUB_NAME_COL = stringPreferencesKey("sub_name_col")
+        val SUB_PHONE_COL = stringPreferencesKey("sub_phone_col")
+        val SUB_PLAN_COL = stringPreferencesKey("sub_plan_col")
+        val SUB_START_COL = stringPreferencesKey("sub_start_col")
+        val SUB_END_COL = stringPreferencesKey("sub_end_col")
+        val SUB_OPTOUT_COL = stringPreferencesKey("sub_optout_col")
+        val SUB_SELECT_QUERY = stringPreferencesKey("sub_select_query")
+        val RENEWAL_TEMPLATE = stringPreferencesKey("renewal_template")
     }
 
     val configFlow: Flow<GatewayConfig> = context.gatewayDataStore.data.map { prefs ->
@@ -74,7 +99,18 @@ class GatewayPreferences(private val context: Context) {
             autoStartOnBoot = prefs[Keys.AUTO_START_BOOT] ?: true,
             deviceId = prefs[Keys.DEVICE_ID].orEmpty(),
             lastSyncAt = prefs[Keys.LAST_SYNC_AT] ?: 0L,
-            lastSyncError = prefs[Keys.LAST_SYNC_ERROR]
+            lastSyncError = prefs[Keys.LAST_SYNC_ERROR],
+            subscribersTableName = prefs[Keys.SUBSCRIBERS_TABLE]?.ifBlank { "subscribers" } ?: "subscribers",
+            subNameColumn = prefs[Keys.SUB_NAME_COL]?.ifBlank { "full_name" } ?: "full_name",
+            subPhoneColumn = prefs[Keys.SUB_PHONE_COL]?.ifBlank { "phone" } ?: "phone",
+            subPlanColumn = prefs[Keys.SUB_PLAN_COL]?.ifBlank { "plan_name" } ?: "plan_name",
+            subStartDateColumn = prefs[Keys.SUB_START_COL]?.ifBlank { "subscription_start" } ?: "subscription_start",
+            subEndDateColumn = prefs[Keys.SUB_END_COL]?.ifBlank { "subscription_end" } ?: "subscription_end",
+            subOptOutColumn = prefs[Keys.SUB_OPTOUT_COL]?.ifBlank { "marketing_opt_out" } ?: "marketing_opt_out",
+            subSelectQuery = prefs[Keys.SUB_SELECT_QUERY]?.ifBlank { "*" } ?: "*",
+            renewalTemplate = prefs[Keys.RENEWAL_TEMPLATE]?.ifBlank {
+                GatewayConfig.DEFAULT_RENEWAL_TEMPLATE
+            } ?: GatewayConfig.DEFAULT_RENEWAL_TEMPLATE
         )
     }
 
@@ -109,6 +145,32 @@ class GatewayPreferences(private val context: Context) {
             prefs[Keys.MAX_RETRIES] = maxRetries.coerceIn(0, 10)
             prefs[Keys.SMS_TEMPLATE] = smsTemplate.trim()
             prefs[Keys.AUTO_START_BOOT] = autoStartOnBoot
+        }
+    }
+
+    suspend fun updateSubscribersSettings(
+        subscribersTableName: String,
+        nameColumn: String,
+        phoneColumn: String,
+        planColumn: String,
+        startDateColumn: String,
+        endDateColumn: String,
+        optOutColumn: String,
+        selectQuery: String,
+        renewalTemplate: String
+    ) {
+        context.gatewayDataStore.edit { prefs ->
+            prefs[Keys.SUBSCRIBERS_TABLE] = subscribersTableName.trim().ifBlank { "subscribers" }
+            prefs[Keys.SUB_NAME_COL] = nameColumn.trim().ifBlank { "full_name" }
+            prefs[Keys.SUB_PHONE_COL] = phoneColumn.trim().ifBlank { "phone" }
+            prefs[Keys.SUB_PLAN_COL] = planColumn.trim().ifBlank { "plan_name" }
+            prefs[Keys.SUB_START_COL] = startDateColumn.trim().ifBlank { "subscription_start" }
+            prefs[Keys.SUB_END_COL] = endDateColumn.trim().ifBlank { "subscription_end" }
+            prefs[Keys.SUB_OPTOUT_COL] = optOutColumn.trim().ifBlank { "marketing_opt_out" }
+            prefs[Keys.SUB_SELECT_QUERY] = selectQuery.trim().ifBlank { "*" }
+            prefs[Keys.RENEWAL_TEMPLATE] = renewalTemplate.trim().ifBlank {
+                GatewayConfig.DEFAULT_RENEWAL_TEMPLATE
+            }
         }
     }
 
