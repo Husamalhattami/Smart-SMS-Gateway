@@ -48,6 +48,12 @@ function isRowDue(row: Record<string, unknown>, nowMs: number): boolean {
   return parsed <= nowMs;
 }
 
+function isRetryExhausted(row: Record<string, unknown>): boolean {
+  const rawRetries = typeof row["retry_count"] === "number" ? row["retry_count"] : 0;
+  const rawMax = typeof row["max_retries"] === "number" ? row["max_retries"] : 0;
+  return rawMax > 0 && rawRetries >= rawMax;
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: CORS_HEADERS });
@@ -104,14 +110,14 @@ Deno.serve(async (req: Request) => {
   const action = typeof body["action"] === "string" ? body["action"].trim() : "";
 
   try {
-    // 1. جلب الطلبات التي حالتها PENDING أو RETRY فقط
+    // 1. جلب الطلبات المصرح بها فقط التي حالتها PENDING أو RETRY
     if (action === "fetch_pending_rewards") {
       const rawLimit = typeof body["limit"] === "number" ? body["limit"] : 20;
       const limit = Math.min(Math.max(Math.trunc(rawLimit), 1), 50);
 
       const url =
         `${supabaseUrl}/rest/v1/${REWARD_QUEUE_TABLE}` +
-        `?status=in.(PENDING,RETRY)&order=created_at.asc&limit=${limit}`;
+        `?status=in.(PENDING,RETRY)&is_authorized=eq.true&order=created_at.asc&limit=${limit}`;
 
       const res = await fetch(url, {
         method: "GET",
@@ -129,9 +135,11 @@ Deno.serve(async (req: Request) => {
       const parsed = text.trim() ? JSON.parse(text) : [];
       const rows = Array.isArray(parsed) ? (parsed as Record<string, unknown>[]) : [];
       const nowMs = Date.now();
-      const dueRows = rows.filter((row) => isRowDue(row, nowMs));
+      const eligibleRows = rows.filter((row) =>
+        row["is_authorized"] === true && isRowDue(row, nowMs) && !isRetryExhausted(row),
+      );
 
-      return jsonResponse({ requests: dueRows });
+      return jsonResponse({ requests: eligibleRows });
     }
 
     // 2. حجز ذري للطلب (PENDING/RETRY -> PROCESSING) لمنع الإرسال المزدوج
@@ -144,7 +152,7 @@ Deno.serve(async (req: Request) => {
 
       const url =
         `${supabaseUrl}/rest/v1/${REWARD_QUEUE_TABLE}` +
-        `?id=eq.${encodeURIComponent(remoteId)}&status=in.(PENDING,RETRY)`;
+        `?id=eq.${encodeURIComponent(remoteId)}&status=in.(PENDING,RETRY)&is_authorized=eq.true`;
 
       const claimPayload: Record<string, unknown> = {
         status: "PROCESSING",
@@ -233,17 +241,22 @@ Deno.serve(async (req: Request) => {
         payload["sim_info"] = body["simLabel"].trim().slice(0, 80);
       }
 
-      const url = `${supabaseUrl}/rest/v1/${REWARD_QUEUE_TABLE}?id=eq.${encodeURIComponent(remoteId)}`;
+      // لا يُسمح بتعديل صف منتهٍ (SENT) أو غير مصرح به (is_authorized=false)
+      const url =
+        `${supabaseUrl}/rest/v1/${REWARD_QUEUE_TABLE}` +
+        `?id=eq.${encodeURIComponent(remoteId)}&status=neq.SENT&is_authorized=eq.true`;
       const res = await fetch(url, {
         method: "PATCH",
         headers: {
           apikey: serviceRoleKey,
           Authorization: `Bearer ${serviceRoleKey}`,
           "Content-Type": "application/json",
+          Prefer: "return=representation",
         },
         body: JSON.stringify(payload),
       });
 
+      const respText = await res.text();
       if (!res.ok) {
         // احتياط محدود إذا كان أحد الأعمدة الاختيارية غير موجود بعد في جدول المستخدم
         const minimalPayload: Record<string, unknown> = { status };
@@ -257,18 +270,23 @@ Deno.serve(async (req: Request) => {
             apikey: serviceRoleKey,
             Authorization: `Bearer ${serviceRoleKey}`,
             "Content-Type": "application/json",
+            Prefer: "return=representation",
           },
           body: JSON.stringify(minimalPayload),
         });
+        const fallbackText = await fallbackRes.text();
         if (!fallbackRes.ok) {
           return jsonResponse(
-            { code: "REWARD_STATUS_UPDATE_ERROR", details: (await fallbackRes.text()).slice(0, 240) },
+            { code: "REWARD_STATUS_UPDATE_ERROR", details: fallbackText.slice(0, 240) },
             fallbackRes.status,
           );
         }
+        const fallbackRows = fallbackText.trim() ? JSON.parse(fallbackText) : [];
+        return jsonResponse({ updated: Array.isArray(fallbackRows) && fallbackRows.length > 0 });
       }
 
-      return jsonResponse({ updated: true });
+      const updatedRows = respText.trim() ? JSON.parse(respText) : [];
+      return jsonResponse({ updated: Array.isArray(updatedRows) && updatedRows.length > 0 });
     }
 
     return jsonResponse({ code: "UNKNOWN_ACTION", message: "Unsupported action." }, 400);

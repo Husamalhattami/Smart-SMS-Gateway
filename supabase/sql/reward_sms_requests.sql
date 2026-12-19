@@ -32,9 +32,9 @@ CREATE TABLE IF NOT EXISTS public.reward_sms_requests (
   -- نص اختياري جاهز (يُستخدم كبديل إذا لم تُرسل حقول المكافأة المنظمة)
   message text,
 
-  -- التحقق من مصدر الطلب وتفويضه قبل الإرسال
+  -- التحقق من مصدر الطلب وتفويضه قبل الإرسال (مرفوض افتراضياً: fail-closed)
   source_app text NOT NULL DEFAULT 'smart_worker',
-  is_authorized boolean NOT NULL DEFAULT true,
+  is_authorized boolean NOT NULL DEFAULT false,
 
   -- دورة حياة الطلب (أحرف كبيرة)
   status text NOT NULL DEFAULT 'PENDING'
@@ -55,10 +55,10 @@ CREATE TABLE IF NOT EXISTS public.reward_sms_requests (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
--- فهرس لتسريع جلب الطلبات المعلقة/المؤجلة بالترتيب الزمني
+-- فهرس لتسريع جلب الطلبات المصرح بها المعلقة/المؤجلة بالترتيب الزمني
 CREATE INDEX IF NOT EXISTS idx_reward_sms_requests_status_created
   ON public.reward_sms_requests (status, created_at ASC)
-  WHERE status IN ('PENDING', 'RETRY');
+  WHERE status IN ('PENDING', 'RETRY') AND is_authorized = true;
 
 -- تحديث updated_at تلقائياً عند كل تعديل
 CREATE OR REPLACE FUNCTION public.set_reward_sms_requests_updated_at()

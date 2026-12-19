@@ -147,17 +147,50 @@ class OtpGatewayEngine(
                         for (req in rewardRows) {
                             val namespacedId = "reward:${req.id}"
                             val existing = dao.getByRemoteId(namespacedId)
+
+                            // Never claim or dispatch unauthorized requests (fail-closed)
+                            if (!req.authorized) {
+                                if (existing == null) {
+                                    dao.insertIfAbsent(
+                                        OtpMessageEntity(
+                                            id = "reward-${req.id}",
+                                            remoteId = namespacedId,
+                                            remoteRequestId = req.id,
+                                            externalMessageId = req.internalTrackingId,
+                                            sourceQueue = SmsSourceQueue.REWARD_SMS_REQUESTS.name,
+                                            phoneRaw = req.phoneRaw,
+                                            phoneNormalized = req.phoneRaw,
+                                            otpCode = "-",
+                                            messageBody = "",
+                                            status = OtpStatus.FAILED,
+                                            retryCount = req.remoteRetryCount,
+                                            maxRetries = req.maxRetries,
+                                            lastError = "تم رفض الطلب: غير مصرح به (is_authorized=false أو مصدر غير موثوق)",
+                                            syncedToSupabase = true,
+                                            createdAt = now,
+                                            updatedAt = now,
+                                            messageType = SmsMessageType.REWARD.name,
+                                            recipientName = PhoneNumberNormalizer.sanitizeField(req.recipientName, 40)
+                                                .takeIf { it.isNotBlank() }
+                                        )
+                                    )
+                                }
+                                continue
+                            }
+
+                            // Never claim or re-send exhausted retry requests
+                            if (req.maxRetries > 0 && req.remoteRetryCount >= req.maxRetries) {
+                                continue
+                            }
+
                             // Never re-send already SENT, SENDING, or queued PENDING messages
-                            if (existing != null) {
-                                if (existing.status == OtpStatus.SENT ||
-                                    existing.status == OtpStatus.SENDING ||
-                                    existing.status == OtpStatus.PENDING
-                                ) {
-                                    continue
-                                }
-                                if (req.remoteRetryCount >= req.maxRetries && req.maxRetries > 0) {
-                                    continue
-                                }
+                            if (existing != null && (
+                                    existing.status == OtpStatus.SENT ||
+                                        existing.status == OtpStatus.SENDING ||
+                                        existing.status == OtpStatus.PENDING
+                                    )
+                            ) {
+                                continue
                             }
 
                             val claimed = rewardGatewayClient.claimRewardRequest(
@@ -976,6 +1009,9 @@ class OtpGatewayEngine(
     suspend fun retryMessage(messageId: String): Boolean {
         val entity = dao.getById(messageId) ?: return false
         if (entity.status == OtpStatus.SENT || entity.status == OtpStatus.SENDING) {
+            return false
+        }
+        if (entity.lastError?.contains("غير مصرح") == true) {
             return false
         }
         val now = clock()

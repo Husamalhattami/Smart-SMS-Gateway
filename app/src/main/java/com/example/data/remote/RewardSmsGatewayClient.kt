@@ -29,7 +29,7 @@ data class RemoteRewardSmsRequest(
     val rewardDetails: String? = null,
     val customMessage: String? = null,
     val sourceApp: String? = null,
-    val authorized: Boolean = true,
+    val authorized: Boolean = false,
     val remoteRetryCount: Int = 0,
     val maxRetries: Int = 3
 ) {
@@ -207,9 +207,9 @@ class RewardSmsGatewayClient(
         val authFlag = row["is_authorized"] ?: row["authorized"]
         val authOk = when (authFlag) {
             is Boolean -> authFlag
-            is String -> !authFlag.equals("false", ignoreCase = true) && authFlag.trim() != "0"
-            is Number -> authFlag.toInt() != 0
-            else -> true
+            is String -> authFlag.trim().equals("true", ignoreCase = true) || authFlag.trim() == "1"
+            is Number -> authFlag.toInt() == 1
+            else -> false
         }
         val sourceAllowed = sourceApp == null || sourceApp.lowercase() in SupabaseClient.ALLOWED_SOURCE_APPS
 

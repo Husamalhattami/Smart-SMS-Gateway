@@ -35,6 +35,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -75,6 +76,7 @@ private data class QueueCall(
 private class DualQueueMockInterceptor : Interceptor {
     var otpPendingJson = "[]"
     var rewardPendingJson = "[]"
+    var claimRewardSucceeds = true
     val calls = mutableListOf<QueueCall>()
 
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -94,7 +96,7 @@ private class DualQueueMockInterceptor : Interceptor {
                     }
                     reqBody.contains("\"action\":\"claim_reward_request\"") -> {
                         rewardPendingJson = "[]"
-                        200 to """{"claimed":true}"""
+                        200 to """{"claimed":$claimRewardSucceeds}"""
                     }
                     reqBody.contains("\"action\":\"report_reward_status\"") -> {
                         200 to """{"updated":true}"""
@@ -242,7 +244,7 @@ class RewardSmsRequestsQueueRobolectricTest {
                 it.body.contains("\"sentAtIso\"")
         })
 
-        // A RETRY row arriving for an already-SENT reward must NEVER be claimed or re-sent
+        // A RETRY row arriving for an already-SENT authorized reward must NEVER be claimed or re-sent
         interceptor.rewardPendingJson = """
             [{
               "id": "1",
@@ -250,6 +252,7 @@ class RewardSmsRequestsQueueRobolectricTest {
               "phone": "772222222",
               "reward_type": "رصيد",
               "reward_value": "1000 ريال",
+              "is_authorized": true,
               "status": "RETRY",
               "retry_count": 1,
               "max_retries": 3
@@ -261,7 +264,7 @@ class RewardSmsRequestsQueueRobolectricTest {
     }
 
     @Test
-    fun `reward queue rejects unauthorized request and never dispatches SMS`() = runTest {
+    fun `reward queue rejects unauthorized request without claiming or reporting remotely`() = runTest {
         configureBothQueues()
         interceptor.rewardPendingJson = """
             [{
@@ -277,16 +280,106 @@ class RewardSmsRequestsQueueRobolectricTest {
         """.trimIndent()
 
         val summary = engine.runCycle()
-        assertEquals(1, summary.fetchedCount)
+        assertEquals(0, summary.fetchedCount)
         assertEquals(0, summary.dispatchedCount)
 
         val rejected = db.otpMessageDao().getByRemoteId("reward:99")!!
         assertEquals(OtpStatus.FAILED, rejected.status)
         assertTrue(rejected.syncedToSupabase)
-        assertTrue(interceptor.calls.any {
-            it.url.contains("/functions/v1/reward-sms-gateway") &&
-                it.body.contains("\"status\":\"FAILED\"")
-        })
+        assertFalse(interceptor.calls.any { it.body.contains("\"claim_reward_request\"") })
+        assertFalse(interceptor.calls.any { it.body.contains("\"report_reward_status\"") })
+        assertFalse(engine.retryMessage(rejected.id))
+    }
+
+    @Test
+    fun `reward queue treats missing or null is_authorized as unauthorized (fail-closed)`() = runTest {
+        configureBothQueues()
+        interceptor.rewardPendingJson = """
+            [
+              {
+                "id": "101",
+                "phone": "774444444",
+                "reward_type": "رصيد",
+                "reward_value": "1000",
+                "status": "PENDING"
+              },
+              {
+                "id": "102",
+                "phone": "775555555",
+                "reward_type": "رصيد",
+                "reward_value": "2000",
+                "is_authorized": null,
+                "status": "PENDING"
+              }
+            ]
+        """.trimIndent()
+
+        val summary = engine.runCycle()
+        assertEquals(0, summary.fetchedCount)
+        assertEquals(0, summary.dispatchedCount)
+
+        val r101 = db.otpMessageDao().getByRemoteId("reward:101")!!
+        val r102 = db.otpMessageDao().getByRemoteId("reward:102")!!
+        assertEquals(OtpStatus.FAILED, r101.status)
+        assertEquals(OtpStatus.FAILED, r102.status)
+        assertTrue(r101.syncedToSupabase)
+        assertTrue(r102.syncedToSupabase)
+        assertFalse(interceptor.calls.any { it.body.contains("\"claim_reward_request\"") })
+        assertFalse(interceptor.calls.any { it.body.contains("\"report_reward_status\"") })
+        assertFalse(engine.retryMessage(r101.id))
+        assertFalse(engine.retryMessage(r102.id))
+    }
+
+    @Test
+    fun `reward queue skips row when atomic claim returns claimed false to prevent duplicate send`() = runTest {
+        configureBothQueues()
+        interceptor.claimRewardSucceeds = false
+        interceptor.rewardPendingJson = """
+            [{
+              "id": "55",
+              "request_id": "req-lock-55",
+              "phone": "776666666",
+              "recipient_name": "سالم",
+              "reward_type": "رصيد",
+              "reward_value": "500 ريال",
+              "is_authorized": true,
+              "status": "PENDING",
+              "retry_count": 0,
+              "max_retries": 3
+            }]
+        """.trimIndent()
+
+        val summary = engine.runCycle()
+        assertEquals(0, summary.fetchedCount)
+        assertEquals(0, summary.dispatchedCount)
+        assertNull(db.otpMessageDao().getByRemoteId("reward:55"))
+        assertTrue(interceptor.calls.any { it.body.contains("\"claim_reward_request\"") })
+        assertFalse(interceptor.calls.any { it.body.contains("\"report_reward_status\"") })
+    }
+
+    @Test
+    fun `reward queue skips retry-exhausted row even when unseen locally`() = runTest {
+        configureBothQueues()
+        interceptor.rewardPendingJson = """
+            [{
+              "id": "77",
+              "request_id": "req-exhausted-77",
+              "phone": "777777777",
+              "reward_type": "رصيد",
+              "reward_value": "500 ريال",
+              "is_authorized": true,
+              "status": "RETRY",
+              "retry_count": 3,
+              "max_retries": 3
+            }]
+        """.trimIndent()
+
+        val summary = engine.runCycle()
+        assertEquals(0, summary.fetchedCount)
+        assertEquals(0, summary.dispatchedCount)
+        assertNull(db.otpMessageDao().getByRemoteId("reward:77"))
+        assertFalse(interceptor.calls.any { it.body.contains("\"claim_reward_request\"") })
+        assertFalse(interceptor.calls.any { it.body.contains("\"report_reward_status\"") })
     }
 
     @Test

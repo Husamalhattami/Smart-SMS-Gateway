@@ -13,13 +13,21 @@
 
 ## آلية الأمان
 1. **إغلاق `anon` بالكامل** عبر تفعيل RLS وإلغاء صلاحيات `anon` و`public` على `public.reward_sms_requests`.
-2. **لا يوجد `service_role` داخل APK**: الدالة وحدها تقرأ `SUPABASE_SERVICE_ROLE_KEY` من بيئة خادم Supabase.
-3. **التحقق بالزمن الثابت قبل أي عملية**: حتى مع `verify_jwt = false`، تتحقق الدالة من الهيدر `x-gateway-token` مقابل السر `REWARD_SMS_GATEWAY_TOKEN` (16+ حرفاً) باستخدام `SHA-256`، وترفض أي طلب غير مصرح به بخطأ `401 INVALID_GATEWAY_TOKEN`.
-4. **حصر الجدول والأعمدة**: الدالة مثبّتة برمجياً على `public.reward_sms_requests` ولا تقبل اسم جدول من العميل، كما تسمح في `report_reward_status` بتحديث حقول التتبع فقط (`status`, `retry_count`, `error_message`, `sent_at`, `external_message_id`, `gateway_id`, `sim_info`, `next_retry_at`, `updated_at`).
+2. **الرفض افتراضياً (`is_authorized NOT NULL DEFAULT false`)**: لا يتم جلب (`fetch_pending_rewards`) ولا حجز (`claim_reward_request`) ولا تحديث (`report_reward_status`) أي صف ما لم تكن قيمته `is_authorized = true` صراحةً.
+3. **لا يوجد `service_role` أو سر ثابت داخل APK**: الدالة وحدها تقرأ `SUPABASE_SERVICE_ROLE_KEY` من بيئة خادم Supabase، وتتحقق من `x-gateway-token` مقابل `REWARD_SMS_GATEWAY_TOKEN` (16+ حرفاً) بالزمن الثابت (`SHA-256`) **قبل** أي عملية حتى مع `verify_jwt = false`.
+4. **حصر الجدول والأعمدة وعدم المساس بـ `SENT`**: الدالة مثبّتة برمجياً على `public.reward_sms_requests` فقط، وترفض تحديث صفوف حالتها `SENT` (`status=neq.SENT`)، وتحدّث حقول التتبع فقط (`status`, `retry_count`, `error_message`, `sent_at`, `external_message_id`, `gateway_id`, `sim_info`, `next_retry_at`, `updated_at`).
 5. **منع التكرار**:
-   - الاستحواذ الذري `PATCH ...?id=eq.<id>&status=in.(PENDING,RETRY)` → `PROCESSING` مع `Prefer: return=representation`.
-   - فحص محلي فريد في Room باستخدام `remoteId = "reward:<id>"` وعدم إعادة إرسال أي رسالة حالتها `SENT` أو `SENDING`.
-6. **توضيح `external_message_id`**: القيمة التي تُكتب في هذا العمود هي **معرّف تتبع داخلي تولّده البوابة محلياً** (مثل `gw-rwd-<id>`)، **وليست معرّف شركة الاتصالات** لأن واجهة Android `SmsManager` لا تُرجع معرّف شبكة.
+   - الاستحواذ الذري `PATCH ...?id=eq.<id>&status=in.(PENDING,RETRY)&is_authorized=eq.true` → `PROCESSING` مع `Prefer: return=representation`.
+   - فحص محلي فريد في Room باستخدام `remoteId = "reward:<id>"` ومنع إعادة إرسال أي رسالة حالتها `SENT` أو `SENDING` أو استنفدت `max_retries` أو رُفضت كغير مصرح بها.
+6. **توضيح `external_message_id`**: معرّف تتبع داخلي تولّده البوابة محلياً (`gw-rwd-<requestId|id>`)، **وليس معرّف شركة الاتصالات** لأن `SmsManager` لا يُرجع معرّف شبكة.
+
+## آلية توزيع `REWARD_SMS_GATEWAY_TOKEN` بأمان إلى الهاتف
+- **لا تضع الرمز داخل GitHub أو `BuildConfig` أو ملفات الموارد أو APK أبداً.**
+- ولّد الرمز خارجياً: `openssl rand -hex 32`.
+- اضبطه في **Supabase → Edge Functions → Secrets** باسم `REWARD_SMS_GATEWAY_TOKEN`.
+- سلّمه لهاتف البوابة المخصص **خارج الشيفرة** (عبر مدير كلمات مرور، أو مسح QR محلي مشفّر، أو إدخال يدوي مباشر في شاشة الإعدادات).
+- داخل الجهاز، يُشفّر الرمز ويُحفظ محلياً في **Android Keystore (`AES/GCM/NoPadding`)**.
+- عند فقدان الهاتف أو الشك في تسرب الرمز، **دوّر السر فوراً** في Supabase Secrets وأعد إدخاله على الهاتف المعتمد فقط.
 
 ## خطوات النشر اليدوية (بعد المراجعة)
 1. نفّذ `supabase/sql/reward_sms_requests.sql` في **Supabase SQL Editor**.
@@ -28,7 +36,7 @@
    openssl rand -hex 32
    ```
 3. أضفه في **Edge Functions → Secrets** باسم **`REWARD_SMS_GATEWAY_TOKEN`**.
-4. انشر الدالة باسم **`reward-sms-gateway`** مع تعطيل **Verify JWT** (من لوحة التحكم أو عبر CLI):
+4. انشر الدالة باسم **`reward-sms-gateway`** مع تعطيل **Verify JWT**:
    ```bash
    supabase functions deploy reward-sms-gateway --no-verify-jwt
    ```
@@ -40,5 +48,5 @@
    ```
 6. داخل تطبيق **Smart SMS Gateway → الإعدادات**:
    - فعّل **بوابة رسائل المكافآت المستقلة (`reward_sms_requests`)**.
-   - أدخل اسم الدالة `reward-sms-gateway` ورمز `REWARD_SMS_GATEWAY_TOKEN` (يُحفظ مشفراً عبر Android Keystore AES/GCM).
+   - أدخل اسم الدالة `reward-sms-gateway` ورمز `REWARD_SMS_GATEWAY_TOKEN`.
    - اضغط **اختبار اتصال بوابة المكافآت** ثم **حفظ إعدادات المكافآت**.
