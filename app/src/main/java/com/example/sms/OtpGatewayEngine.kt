@@ -16,8 +16,10 @@ import com.example.data.remote.RemoteDispatchClaimResult
 import com.example.data.remote.SubscriberInfo
 import com.example.data.remote.SubscriptionDateParser
 import com.example.data.remote.SupabaseClient
+import com.example.util.DeviceReadinessState
 import com.example.util.PhoneNormalizationResult
 import com.example.util.PhoneNumberNormalizer
+import com.example.util.ReadinessProvider
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -56,6 +58,7 @@ class OtpGatewayEngine(
     private val simCardManager: SimCardManager,
     private val campaignDao: CampaignDao? = null,
     private val optOutDao: OptOutDao? = null,
+    private val readinessProvider: ReadinessProvider = ReadinessProvider { DeviceReadinessState() },
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val batchPaceDelayMs: Long = 350L
 ) {
@@ -70,50 +73,70 @@ class OtpGatewayEngine(
             val now = clock()
             val config = preferences.configFlow.first()
             val apiKey = secretStorage.getSupabaseApiKey()
+            val gatewayToken = secretStorage.getGatewayFunctionToken()
             val deviceId = preferences.getOrCreateDeviceId()
+            val readiness = readinessProvider.check()
 
             // 1. Recover stale SENDING messages (timeout > 45s without broadcast)
             recoverStaleSending(now)
 
-            // 2. Push any unsynced local outcomes to Supabase
-            val syncedBack = syncUnsyncedStatuses(config, apiKey)
-
-            // 3. Pull pending OTP requests from Supabase if configured
+            var syncedBack = 0
             var fetched = 0
             var fetchError: String? = null
-            if (config.supabaseUrl.isNotBlank() && apiKey.isNotBlank()) {
-                val remoteResult = supabaseClient.fetchPendingRequests(config, apiKey)
-                if (remoteResult.isSuccess) {
-                    val requests = remoteResult.getOrNull().orEmpty()
-                    for (req in requests) {
-                        // Local deduplication check BEFORE claiming remotely
-                        val existing = dao.getByRemoteId(req.remoteId)
-                        if (existing != null) continue
 
-                        val claimed = supabaseClient.claimRequest(
-                            config = config,
-                            apiKey = apiKey,
-                            remoteId = req.remoteId,
-                            deviceId = deviceId
-                        ).getOrDefault(false)
-
-                        if (!claimed) continue
-
-                        fetched++
-                        enqueueRemoteRequest(req, config, now)
-                    }
-                    preferences.recordSyncResult(now, null)
-                } else {
-                    fetchError = remoteResult.exceptionOrNull()?.message
+            if (!readiness.isOnline) {
+                fetchError = readiness.offlineReasonArabic
+                if (config.supabaseUrl.isNotBlank() && apiKey.isNotBlank()) {
                     preferences.recordSyncResult(now, fetchError)
+                }
+            } else {
+                // 2. Push any unsynced local outcomes to Supabase
+                syncedBack = syncUnsyncedStatuses(config, apiKey, gatewayToken)
+
+                // 3. Pull pending OTP & Reward requests from Supabase if configured
+                if (config.supabaseUrl.isNotBlank() && apiKey.isNotBlank()) {
+                    val remoteResult = supabaseClient.fetchPendingRequests(
+                        config = config,
+                        apiKey = apiKey,
+                        gatewayToken = gatewayToken
+                    )
+                    if (remoteResult.isSuccess) {
+                        val requests = remoteResult.getOrNull().orEmpty()
+                        for (req in requests) {
+                            // Local deduplication check BEFORE claiming remotely
+                            val existing = dao.getByRemoteId(req.remoteId)
+                            if (existing != null) continue
+
+                            val claimed = supabaseClient.claimRequest(
+                                config = config,
+                                apiKey = apiKey,
+                                remoteId = req.remoteId,
+                                deviceId = deviceId,
+                                gatewayToken = gatewayToken
+                            ).getOrDefault(false)
+
+                            if (!claimed) continue
+
+                            fetched++
+                            enqueueRemoteRequest(req, config, now)
+                        }
+                        preferences.recordSyncResult(now, null)
+                    } else {
+                        fetchError = remoteResult.exceptionOrNull()?.message
+                        preferences.recordSyncResult(now, fetchError)
+                    }
                 }
             }
 
-            // 4. Dispatch due local messages (OTP + Renewal + Campaign)
-            val dispatched = processDueQueue(config, now)
+            // 4. Dispatch due local messages (OTP + Reward + Renewal + Campaign) if phone is ready
+            val dispatched = processDueQueue(config, now, readiness)
 
-            // 5. Sync again if any immediate validation/permission errors occurred
-            val extraSynced = syncUnsyncedStatuses(config, apiKey)
+            // 5. Sync again if online and any immediate validation/authorization errors occurred
+            val extraSynced = if (readiness.isOnline) {
+                syncUnsyncedStatuses(config, apiKey, gatewayToken)
+            } else {
+                0
+            }
 
             CycleSummary(
                 fetchedCount = fetched,
@@ -413,31 +436,93 @@ class OtpGatewayEngine(
         config: GatewayConfig,
         now: Long
     ) {
-        if (req.otpCode.isBlank()) {
+        val isReward = req.isRewardRequest
+        val messageType = if (isReward) SmsMessageType.REWARD.name else SmsMessageType.OTP.name
+        val cleanRecipientName = PhoneNumberNormalizer.sanitizeField(req.recipientName, 40)
+            .takeIf { it.isNotBlank() }
+
+        // 1. Strict source authorization check: never dispatch unauthorized requests
+        if (!req.authorized) {
             dao.insertIfAbsent(
                 OtpMessageEntity(
                     id = "remote-${req.remoteId}",
                     remoteId = req.remoteId,
                     phoneRaw = req.phoneRaw,
                     phoneNormalized = req.phoneRaw,
-                    otpCode = "",
+                    otpCode = if (isReward) "-" else "",
                     messageBody = "",
                     status = OtpStatus.FAILED,
                     maxRetries = config.maxRetries,
-                    lastError = "رمز التحقق فارغ في قاعدة البيانات",
+                    lastError = "تم رفض الطلب: مصدر غير مصرح به أو غير موثوق (${req.sourceApp ?: "غير محدد"})",
                     syncedToSupabase = false,
                     createdAt = now,
-                    updatedAt = now
+                    updatedAt = now,
+                    messageType = messageType,
+                    recipientName = cleanRecipientName
                 )
             )
             return
         }
 
-        val messageBody = PhoneNumberNormalizer.buildMessageBody(
-            template = config.smsTemplate,
-            otpCode = req.otpCode,
-            customMessage = req.customMessage
-        )
+        // 2. Build message body according to type (Reward vs OTP)
+        val messageBody = if (isReward) {
+            val built = PhoneNumberNormalizer.buildRewardMessageBody(
+                recipientName = req.recipientName,
+                rewardType = req.rewardType,
+                rewardValue = req.rewardValue,
+                rewardReason = req.rewardReason,
+                rewardDetails = req.rewardDetails,
+                customMessage = req.customMessage
+            )
+            if (built.isBlank()) {
+                dao.insertIfAbsent(
+                    OtpMessageEntity(
+                        id = "remote-${req.remoteId}",
+                        remoteId = req.remoteId,
+                        phoneRaw = req.phoneRaw,
+                        phoneNormalized = req.phoneRaw,
+                        otpCode = "-",
+                        messageBody = "",
+                        status = OtpStatus.FAILED,
+                        maxRetries = config.maxRetries,
+                        lastError = "بيانات رسالة المكافأة فارغة في قاعدة البيانات",
+                        syncedToSupabase = false,
+                        createdAt = now,
+                        updatedAt = now,
+                        messageType = SmsMessageType.REWARD.name,
+                        recipientName = cleanRecipientName
+                    )
+                )
+                return
+            }
+            built
+        } else {
+            if (req.otpCode.isBlank()) {
+                dao.insertIfAbsent(
+                    OtpMessageEntity(
+                        id = "remote-${req.remoteId}",
+                        remoteId = req.remoteId,
+                        phoneRaw = req.phoneRaw,
+                        phoneNormalized = req.phoneRaw,
+                        otpCode = "",
+                        messageBody = "",
+                        status = OtpStatus.FAILED,
+                        maxRetries = config.maxRetries,
+                        lastError = "رمز التحقق فارغ في قاعدة البيانات",
+                        syncedToSupabase = false,
+                        createdAt = now,
+                        updatedAt = now,
+                        messageType = SmsMessageType.OTP.name
+                    )
+                )
+                return
+            }
+            PhoneNumberNormalizer.buildMessageBody(
+                template = config.smsTemplate,
+                otpCode = req.otpCode,
+                customMessage = req.customMessage
+            )
+        }
 
         when (val normalized = PhoneNumberNormalizer.normalize(req.phoneRaw)) {
             is PhoneNormalizationResult.Invalid -> {
@@ -447,14 +532,16 @@ class OtpGatewayEngine(
                         remoteId = req.remoteId,
                         phoneRaw = req.phoneRaw,
                         phoneNormalized = req.phoneRaw,
-                        otpCode = req.otpCode,
+                        otpCode = if (isReward) "-" else req.otpCode,
                         messageBody = messageBody,
                         status = OtpStatus.FAILED,
                         maxRetries = config.maxRetries,
                         lastError = normalized.reasonArabic,
                         syncedToSupabase = false,
                         createdAt = now,
-                        updatedAt = now
+                        updatedAt = now,
+                        messageType = messageType,
+                        recipientName = cleanRecipientName
                     )
                 )
             }
@@ -465,21 +552,27 @@ class OtpGatewayEngine(
                         remoteId = req.remoteId,
                         phoneRaw = req.phoneRaw,
                         phoneNormalized = normalized.e164,
-                        otpCode = req.otpCode,
+                        otpCode = if (isReward) "-" else req.otpCode,
                         messageBody = messageBody,
                         status = OtpStatus.PENDING,
                         maxRetries = config.maxRetries,
                         simSubscriptionId = config.selectedSubscriptionId,
                         simLabel = simCardManager.resolveSimLabel(config.selectedSubscriptionId),
                         createdAt = now,
-                        updatedAt = now
+                        updatedAt = now,
+                        messageType = messageType,
+                        recipientName = cleanRecipientName
                     )
                 )
             }
         }
     }
 
-    private suspend fun processDueQueue(config: GatewayConfig, now: Long): Int {
+    private suspend fun processDueQueue(
+        config: GatewayConfig,
+        now: Long,
+        readiness: DeviceReadinessState = readinessProvider.check()
+    ): Int {
         val due = dao.getDueMessages(now, limit = 25)
         if (due.isEmpty()) return 0
 
@@ -488,6 +581,20 @@ class OtpGatewayEngine(
                 dao.update(
                     item.copy(
                         lastError = "صلاحية إرسال الرسائل (SEND_SMS) غير ممنوحة",
+                        updatedAt = now
+                    )
+                )
+            }
+            return 0
+        }
+
+        if (!readiness.canDispatchSms) {
+            val pauseReason = readiness.smsUnavailableReasonArabic
+                ?: "الهاتف غير جاهز للإرسال عبر الشريحة حالياً"
+            for (item in due) {
+                dao.update(
+                    item.copy(
+                        lastError = pauseReason,
                         updatedAt = now
                     )
                 )
@@ -573,7 +680,8 @@ class OtpGatewayEngine(
         if (entity.remoteId != null) {
             val config = preferences.configFlow.first()
             val apiKey = secretStorage.getSupabaseApiKey()
-            syncUnsyncedStatuses(config, apiKey)
+            val gatewayToken = secretStorage.getGatewayFunctionToken()
+            syncUnsyncedStatuses(config, apiKey, gatewayToken)
         } else if (entity.campaignId != null) {
             val config = preferences.configFlow.first()
             val apiKey = secretStorage.getSupabaseApiKey()
@@ -674,8 +782,15 @@ class OtpGatewayEngine(
         }
     }
 
-    suspend fun retryMessage(messageId: String) {
-        val entity = dao.getById(messageId) ?: return
+    /**
+     * Safely re-queues a FAILED or RETRY_WAIT message while preserving its unique `id`/`remoteId`.
+     * Strictly refuses to retry messages that are already SENT or SENDING to prevent duplicate SMS.
+     */
+    suspend fun retryMessage(messageId: String): Boolean {
+        val entity = dao.getById(messageId) ?: return false
+        if (entity.status == OtpStatus.SENT || entity.status == OtpStatus.SENDING) {
+            return false
+        }
         val now = clock()
         dao.update(
             entity.copy(
@@ -688,6 +803,7 @@ class OtpGatewayEngine(
                 syncedToSupabase = entity.remoteId == null
             )
         )
+        return true
     }
 
     private suspend fun recoverStaleSending(now: Long) {
@@ -738,7 +854,11 @@ class OtpGatewayEngine(
         }
     }
 
-    private suspend fun syncUnsyncedStatuses(config: GatewayConfig, apiKey: String): Int {
+    private suspend fun syncUnsyncedStatuses(
+        config: GatewayConfig,
+        apiKey: String,
+        gatewayToken: String = ""
+    ): Int {
         if (config.supabaseUrl.isBlank() || apiKey.isBlank()) return 0
         val unsynced = dao.getUnsyncedStatusMessages()
         var synced = 0
@@ -759,7 +879,8 @@ class OtpGatewayEngine(
                 errorMessage = item.lastError,
                 retryCount = item.retryCount,
                 simLabel = item.simLabel,
-                sentAtIso = sentIso
+                sentAtIso = sentIso,
+                gatewayToken = gatewayToken
             )
             if (result.isSuccess) {
                 dao.update(item.copy(syncedToSupabase = true))

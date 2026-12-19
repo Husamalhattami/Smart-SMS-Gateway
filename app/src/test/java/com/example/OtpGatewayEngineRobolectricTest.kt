@@ -38,7 +38,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 private class FakeSecretStorage(
     private var key: String = "test-anon-key",
-    private var fnToken: String = "test-gateway-token-123456"
+    private var fnToken: String = ""
 ) : SecretStorage {
     override fun saveSupabaseApiKey(apiKey: String) { key = apiKey }
     override fun getSupabaseApiKey(): String = key

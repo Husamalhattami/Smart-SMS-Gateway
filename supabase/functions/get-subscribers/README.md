@@ -59,3 +59,24 @@ curl -i -X POST "https://<PROJECT_REF>.supabase.co/functions/v1/get-subscribers"
    - اسم الدالة: `get-subscribers`
    - `SMS_GATEWAY_TOKEN`: الصق نفس الرمز الذي عيّنته في **Edge Functions → Secrets**.
 4. اضغط **حفظ وتحديث المشتركين** ثم افتح تبويب **المشتركون**.
+
+## استقبال طلبات رسائل المكافآت عبر نفس الدالة (`otp_requests`)
+
+تدعم النسخة المحدّثة من `get-subscribers` أيضاً الإجراءات التالية المحمية بنفس رمز `x-gateway-token` (وترفض أي وصول إلى `profiles` أو `subscriptions` أو `subscription_plans` أو `rewards` برمز `403 FORBIDDEN_TABLE`):
+- `fetch_pending_requests`
+- `claim_request`
+- `report_status`
+
+لإضافة أعمدة المكافآت والتحقق من المصدر إلى جدول `public.otp_requests` دون التأثير على طلبات OTP الحالية:
+
+```sql
+ALTER TABLE public.otp_requests
+  ADD COLUMN IF NOT EXISTS request_type text DEFAULT 'OTP',
+  ADD COLUMN IF NOT EXISTS recipient_name text,
+  ADD COLUMN IF NOT EXISTS reward_type text,
+  ADD COLUMN IF NOT EXISTS reward_value text,
+  ADD COLUMN IF NOT EXISTS reward_reason text,
+  ADD COLUMN IF NOT EXISTS reward_details text,
+  ADD COLUMN IF NOT EXISTS source_app text,
+  ADD COLUMN IF NOT EXISTS is_authorized boolean DEFAULT true;
+```

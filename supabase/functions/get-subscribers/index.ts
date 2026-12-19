@@ -15,8 +15,23 @@ const FORBIDDEN_PHONE_COLUMNS = new Set([
   "e_mail",
 ]);
 const ALLOWED_DISPATCH_STATUSES = new Set(["claimed", "sent", "failed", "retrying"]);
+const ALLOWED_QUEUE_STATUSES = new Set(["processing", "sent", "failed", "retrying"]);
+const PROTECTED_CORE_TABLES = new Set([
+  "profiles",
+  "subscriptions",
+  "subscription_plans",
+  "rewards",
+  "user_rewards",
+  "wallets",
+]);
 const OPT_OUTS_TABLE = "sms_opt_outs";
 const DISPATCHES_TABLE = "sms_campaign_dispatches";
+
+function safeQueueTable(value: unknown): string | null {
+  const table = safeIdentifier(value, "otp_requests");
+  if (PROTECTED_CORE_TABLES.has(table.toLowerCase())) return null;
+  return table;
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -422,6 +437,133 @@ Deno.serve(async (req: Request) => {
         rows = [];
       }
       return jsonResponse({ result: Array.isArray(rows) && rows.length > 0 ? "claimed" : "already_claimed" });
+    }
+
+    if (action === "fetch_pending_requests") {
+      const queueTable = safeQueueTable(body["tableName"]);
+      if (!queueTable) {
+        return jsonResponse({ code: "FORBIDDEN_TABLE", message: "Access to protected core tables is denied." }, 403);
+      }
+      const statusCol = safeIdentifier(body["statusCol"], "status");
+      const rawLimit = typeof body["limit"] === "number" ? body["limit"] : 20;
+      const limit = Math.min(Math.max(Math.trunc(rawLimit), 1), 50);
+
+      const url = `${supabaseUrl}/rest/v1/${encodeURIComponent(queueTable)}?${encodeURIComponent(statusCol)}=eq.pending&order=created_at.asc&limit=${limit}`;
+      const res = await fetch(url, {
+        method: "GET",
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+          Accept: "application/json",
+        },
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        return jsonResponse({ code: "QUEUE_FETCH_ERROR", details: text.slice(0, 200) }, res.status);
+      }
+      const rows = text.trim() ? JSON.parse(text) : [];
+      return jsonResponse({ requests: Array.isArray(rows) ? rows : [] });
+    }
+
+    if (action === "claim_request") {
+      const queueTable = safeQueueTable(body["tableName"]);
+      if (!queueTable) {
+        return jsonResponse({ code: "FORBIDDEN_TABLE", message: "Access to protected core tables is denied." }, 403);
+      }
+      const statusCol = safeIdentifier(body["statusCol"], "status");
+      const remoteId = typeof body["remoteId"] === "string" ? body["remoteId"].trim().slice(0, 120) : "";
+      const deviceId = typeof body["gatewayId"] === "string" ? body["gatewayId"].trim().slice(0, 64) : "";
+      if (!remoteId) {
+        return jsonResponse({ code: "INVALID_REMOTE_ID", message: "Missing remoteId." }, 400);
+      }
+
+      const url = `${supabaseUrl}/rest/v1/${encodeURIComponent(queueTable)}?id=eq.${encodeURIComponent(remoteId)}&${encodeURIComponent(statusCol)}=eq.pending`;
+      const res = await fetch(url, {
+        method: "PATCH",
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+          "Content-Type": "application/json",
+          Prefer: "return=representation",
+        },
+        body: JSON.stringify({
+          [statusCol]: "processing",
+          ...(deviceId ? { gateway_id: deviceId } : {}),
+        }),
+      });
+      const text = await res.text();
+      if (!res.ok && (text.includes("gateway_id") || text.includes("PGRST204"))) {
+        const retryRes = await fetch(url, {
+          method: "PATCH",
+          headers: {
+            apikey: serviceRoleKey,
+            Authorization: `Bearer ${serviceRoleKey}`,
+            "Content-Type": "application/json",
+            Prefer: "return=representation",
+          },
+          body: JSON.stringify({ [statusCol]: "processing" }),
+        });
+        const retryText = await retryRes.text();
+        if (!retryRes.ok) {
+          return jsonResponse({ code: "QUEUE_CLAIM_ERROR", details: retryText.slice(0, 200) }, retryRes.status);
+        }
+        const retryRows = retryText.trim() ? JSON.parse(retryText) : [];
+        return jsonResponse({ claimed: Array.isArray(retryRows) && retryRows.length > 0 });
+      }
+      if (!res.ok) {
+        return jsonResponse({ code: "QUEUE_CLAIM_ERROR", details: text.slice(0, 200) }, res.status);
+      }
+      const rows = text.trim() ? JSON.parse(text) : [];
+      return jsonResponse({ claimed: Array.isArray(rows) && rows.length > 0 });
+    }
+
+    if (action === "report_status") {
+      const queueTable = safeQueueTable(body["tableName"]);
+      if (!queueTable) {
+        return jsonResponse({ code: "FORBIDDEN_TABLE", message: "Access to protected core tables is denied." }, 403);
+      }
+      const statusCol = safeIdentifier(body["statusCol"], "status");
+      const remoteId = typeof body["remoteId"] === "string" ? body["remoteId"].trim().slice(0, 120) : "";
+      const status = typeof body["remoteStatus"] === "string" ? body["remoteStatus"].trim() : "";
+      if (!remoteId || !ALLOWED_QUEUE_STATUSES.has(status)) {
+        return jsonResponse({ code: "INVALID_STATUS_PAYLOAD", message: "Invalid queue status update." }, 400);
+      }
+
+      const payload: Record<string, unknown> = {
+        [statusCol]: status,
+      };
+      if (typeof body["retryCount"] === "number") payload["retry_count"] = Math.max(0, Math.trunc(body["retryCount"]));
+      if (typeof body["errorMessage"] === "string") payload["error_message"] = body["errorMessage"].slice(0, 240);
+      else if (body["errorMessage"] === null) payload["error_message"] = null;
+      if (typeof body["sentAtIso"] === "string" && body["sentAtIso"].trim()) payload["sent_at"] = body["sentAtIso"].trim();
+      if (typeof body["simLabel"] === "string" && body["simLabel"].trim()) payload["sim_info"] = body["simLabel"].trim().slice(0, 80);
+
+      const url = `${supabaseUrl}/rest/v1/${encodeURIComponent(queueTable)}?id=eq.${encodeURIComponent(remoteId)}`;
+      const res = await fetch(url, {
+        method: "PATCH",
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        // Fallback minimal update if optional columns do not exist
+        const fallbackRes = await fetch(url, {
+          method: "PATCH",
+          headers: {
+            apikey: serviceRoleKey,
+            Authorization: `Bearer ${serviceRoleKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ [statusCol]: status }),
+        });
+        if (!fallbackRes.ok) {
+          return jsonResponse({ code: "QUEUE_STATUS_ERROR", details: (await fallbackRes.text()).slice(0, 200) }, fallbackRes.status);
+        }
+      }
+      return jsonResponse({ updated: true });
     }
 
     if (action === "update_dispatch_status") {

@@ -24,8 +24,22 @@ data class RemoteOtpRequest(
     val remoteId: String,
     val phoneRaw: String,
     val otpCode: String,
-    val customMessage: String?
-)
+    val customMessage: String?,
+    val requestType: String = "OTP",
+    val recipientName: String? = null,
+    val rewardType: String? = null,
+    val rewardValue: String? = null,
+    val rewardReason: String? = null,
+    val rewardDetails: String? = null,
+    val sourceApp: String? = null,
+    val authorized: Boolean = true
+) {
+    val isRewardRequest: Boolean
+        get() = requestType.equals("REWARD", ignoreCase = true) ||
+            requestType.contains("مكاف") ||
+            !rewardType.isNullOrBlank() ||
+            !rewardValue.isNullOrBlank()
+}
 
 sealed class RemoteDispatchClaimResult {
     data object Claimed : RemoteDispatchClaimResult()
@@ -163,7 +177,8 @@ class SupabaseClient(
     suspend fun fetchPendingRequests(
         config: GatewayConfig,
         apiKey: String,
-        limit: Int = 20
+        limit: Int = 20,
+        gatewayToken: String = ""
     ): Result<List<RemoteOtpRequest>> = withContext(Dispatchers.IO) {
         validateUrlAndIdentifier(config)?.let {
             return@withContext Result.failure(IllegalArgumentException(it))
@@ -173,6 +188,29 @@ class SupabaseClient(
         }
         if (SupabaseKeySecurity.isServiceRoleKey(apiKey)) {
             return@withContext Result.failure(IllegalArgumentException(SupabaseKeySecurity.SERVICE_ROLE_FORBIDDEN_MESSAGE))
+        }
+
+        val cleanToken = gatewayToken.trim()
+        if (config.useEdgeFunctionForSubscribers && cleanToken.isNotBlank() && !SupabaseKeySecurity.isServiceRoleKey(cleanToken)) {
+            val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
+            return@withContext callEdgeFunction(
+                config = config,
+                anonApiKey = apiKey,
+                gatewayToken = cleanToken,
+                fnName = fnName,
+                payload = mapOf(
+                    "action" to "fetch_pending_requests",
+                    "tableName" to config.tableName,
+                    "statusCol" to config.statusColumn,
+                    "limit" to limit.coerceIn(1, 50)
+                )
+            ).map { json ->
+                @Suppress("UNCHECKED_CAST")
+                val rows = (json["requests"] as? List<*>)
+                    ?.mapNotNull { it as? Map<String, Any?> }
+                    .orEmpty()
+                rows.mapNotNull { parseRemoteRequestRow(it, config) }
+            }
         }
 
         val baseUrl = config.supabaseUrl.trim().trimEnd('/').toHttpUrlOrNull()
@@ -202,28 +240,92 @@ class SupabaseClient(
                     throw IllegalStateException(mapHttpError(response.code, bodyStr, config.tableName))
                 }
                 val rows = listAdapter.fromJson(bodyStr).orEmpty()
-                rows.mapNotNull { row ->
-                    val idVal = row["id"]?.let { normalizeId(it) } ?: return@mapNotNull null
-                    val phoneVal = row[config.phoneColumn]?.toString()?.trim().orEmpty()
-                    val codeVal = row[config.codeColumn]?.toString()?.trim().orEmpty()
-                    val msgVal = row[config.messageColumn]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                    RemoteOtpRequest(
-                        remoteId = idVal,
-                        phoneRaw = phoneVal,
-                        otpCode = codeVal,
-                        customMessage = msgVal
-                    )
-                }
+                rows.mapNotNull { parseRemoteRequestRow(it, config) }
             }
         }.recoverCatching { throw mapNetworkException(it) }
+    }
+
+    internal fun parseRemoteRequestRow(
+        row: Map<String, Any?>,
+        config: GatewayConfig
+    ): RemoteOtpRequest? {
+        val idVal = row["id"]?.let { normalizeId(it) } ?: return null
+        val phoneVal = row[config.phoneColumn]?.toString()?.trim().orEmpty()
+        val codeVal = row[config.codeColumn]?.toString()?.trim().orEmpty()
+        val msgVal = row[config.messageColumn]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+
+        val rawType = listOf("request_type", "message_type", "type")
+            .firstNotNullOfOrNull { row[it]?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            ?: "OTP"
+
+        val recipientName = listOf("recipient_name", "user_name", "beneficiary_name", "display_name")
+            .firstNotNullOfOrNull { row[it]?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+
+        val rewardType = listOf("reward_type", "bonus_type")
+            .firstNotNullOfOrNull { row[it]?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        val rewardValue = listOf("reward_value", "bonus_value", "amount")
+            .firstNotNullOfOrNull { row[it]?.let { v -> normalizeScalar(v) }?.takeIf { s -> s.isNotEmpty() } }
+        val rewardReason = listOf("reward_reason", "reason")
+            .firstNotNullOfOrNull { row[it]?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        val rewardDetails = listOf("reward_details", "details", "description")
+            .firstNotNullOfOrNull { row[it]?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+
+        val sourceApp = listOf("source_app", "origin", "app_source")
+            .firstNotNullOfOrNull { row[it]?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+
+        val explicitAuthFlag = row["is_authorized"] ?: row["authorized"]
+        val authFlagOk = when (explicitAuthFlag) {
+            is Boolean -> explicitAuthFlag
+            is String -> !explicitAuthFlag.equals("false", ignoreCase = true) &&
+                explicitAuthFlag.trim() != "0"
+            is Number -> explicitAuthFlag.toInt() != 0
+            else -> true
+        }
+        val sourceAllowed = sourceApp == null || sourceApp.lowercase() in ALLOWED_SOURCE_APPS
+
+        return RemoteOtpRequest(
+            remoteId = idVal,
+            phoneRaw = phoneVal,
+            otpCode = codeVal,
+            customMessage = msgVal,
+            requestType = rawType,
+            recipientName = recipientName,
+            rewardType = rewardType,
+            rewardValue = rewardValue,
+            rewardReason = rewardReason,
+            rewardDetails = rewardDetails,
+            sourceApp = sourceApp,
+            authorized = authFlagOk && sourceAllowed
+        )
     }
 
     suspend fun claimRequest(
         config: GatewayConfig,
         apiKey: String,
         remoteId: String,
-        deviceId: String
+        deviceId: String,
+        gatewayToken: String = ""
     ): Result<Boolean> = withContext(Dispatchers.IO) {
+        val cleanToken = gatewayToken.trim()
+        if (config.useEdgeFunctionForSubscribers && cleanToken.isNotBlank() &&
+            !SupabaseKeySecurity.isServiceRoleKey(apiKey) && !SupabaseKeySecurity.isServiceRoleKey(cleanToken)
+        ) {
+            val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
+            return@withContext callEdgeFunction(
+                config = config,
+                anonApiKey = apiKey,
+                gatewayToken = cleanToken,
+                fnName = fnName,
+                payload = mapOf(
+                    "action" to "claim_request",
+                    "tableName" to config.tableName,
+                    "statusCol" to config.statusColumn,
+                    "remoteId" to remoteId,
+                    "gatewayId" to deviceId
+                )
+            ).map { json -> json["claimed"] as? Boolean ?: false }
+        }
+
         val fullPayload = mapOf(
             config.statusColumn to "processing",
             "gateway_id" to deviceId
@@ -259,8 +361,33 @@ class SupabaseClient(
         errorMessage: String?,
         retryCount: Int,
         simLabel: String?,
-        sentAtIso: String?
+        sentAtIso: String?,
+        gatewayToken: String = ""
     ): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanToken = gatewayToken.trim()
+        if (config.useEdgeFunctionForSubscribers && cleanToken.isNotBlank() &&
+            !SupabaseKeySecurity.isServiceRoleKey(apiKey) && !SupabaseKeySecurity.isServiceRoleKey(cleanToken)
+        ) {
+            val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
+            return@withContext callEdgeFunction(
+                config = config,
+                anonApiKey = apiKey,
+                gatewayToken = cleanToken,
+                fnName = fnName,
+                payload = buildMap {
+                    put("action", "report_status")
+                    put("tableName", config.tableName)
+                    put("statusCol", config.statusColumn)
+                    put("remoteId", remoteId)
+                    put("remoteStatus", remoteStatus)
+                    put("retryCount", retryCount)
+                    put("errorMessage", errorMessage)
+                    if (sentAtIso != null) put("sentAtIso", sentAtIso)
+                    if (simLabel != null) put("simLabel", simLabel)
+                }
+            ).map { Unit }
+        }
+
         val fullPayload = buildMap<String, Any?> {
             put(config.statusColumn, remoteStatus)
             put("retry_count", retryCount)
@@ -946,7 +1073,9 @@ class SupabaseClient(
         }
     }
 
-    private fun normalizeId(value: Any): String {
+    private fun normalizeId(value: Any): String = normalizeScalar(value)
+
+    private fun normalizeScalar(value: Any): String {
         return when (value) {
             is Double -> {
                 val asLong = value.toLong()
@@ -1046,6 +1175,15 @@ class SupabaseClient(
     companion object {
         const val OPT_OUTS_TABLE = "sms_opt_outs"
         const val DISPATCHES_TABLE = "sms_campaign_dispatches"
+
+        val ALLOWED_SOURCE_APPS = setOf(
+            "smart_worker",
+            "smart_worker_app",
+            "smart-worker",
+            "smartworker",
+            "worker_account",
+            "حساب العامل الذكي"
+        )
 
         val COORDINATION_SQL_SCHEMA = """
             -- جداول مساعدة اختيارية لمنع التكرار وإلغاء الرسائل التسويقية عبر أكثر من جهاز

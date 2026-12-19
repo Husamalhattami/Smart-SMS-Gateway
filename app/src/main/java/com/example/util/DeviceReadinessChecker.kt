@@ -1,0 +1,84 @@
+package com.example.util
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.provider.Settings
+import android.telephony.TelephonyManager
+import androidx.core.content.ContextCompat
+
+data class DeviceReadinessState(
+    val isOnline: Boolean = true,
+    val isAirplaneModeOn: Boolean = false,
+    val isSmsCapable: Boolean = true,
+    val hasActiveSim: Boolean = true,
+    val hasSendSmsPermission: Boolean = true
+) {
+    val canDispatchSms: Boolean
+        get() = hasSendSmsPermission && isSmsCapable && !isAirplaneModeOn && hasActiveSim
+
+    val smsUnavailableReasonArabic: String?
+        get() = when {
+            !hasSendSmsPermission -> "صلاحية إرسال الرسائل (SEND_SMS) غير ممنوحة"
+            !isSmsCapable -> "هذا الجهاز لا يدعم إرسال رسائل SMS عبر الشريحة"
+            isAirplaneModeOn -> "وضع الطيران مفعّل حالياً — تم تأجيل الإرسال لحين عودة الشبكة الخلوية"
+            !hasActiveSim -> "لا توجد شريحة SIM جاهزة للإرسال في الهاتف حالياً"
+            else -> null
+        }
+
+    val offlineReasonArabic: String?
+        get() = if (!isOnline) {
+            "لا يوجد اتصال بالإنترنت — ستُستأنف المزامنة مع Supabase تلقائياً عند عودة الشبكة"
+        } else null
+}
+
+fun interface ReadinessProvider {
+    fun check(): DeviceReadinessState
+}
+
+class DeviceReadinessChecker(private val context: Context) : ReadinessProvider {
+
+    override fun check(): DeviceReadinessState {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val isOnline = if (cm != null) {
+            val activeNetwork = cm.activeNetwork
+            val caps = activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            caps != null && (
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                )
+        } else {
+            false
+        }
+
+        val airplaneModeOn = runCatching {
+            Settings.Global.getInt(context.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) != 0
+        }.getOrDefault(false)
+
+        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+        val isSmsCapable = runCatching {
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY) &&
+                (tm?.isSmsCapable ?: false)
+        }.getOrDefault(false)
+
+        val simState = runCatching { tm?.simState ?: TelephonyManager.SIM_STATE_UNKNOWN }
+            .getOrDefault(TelephonyManager.SIM_STATE_UNKNOWN)
+        val hasActiveSim = simState == TelephonyManager.SIM_STATE_READY ||
+            simState == TelephonyManager.SIM_STATE_UNKNOWN
+
+        val hasSendSms = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.SEND_SMS
+        ) == PackageManager.PERMISSION_GRANTED
+
+        return DeviceReadinessState(
+            isOnline = isOnline,
+            isAirplaneModeOn = airplaneModeOn,
+            isSmsCapable = isSmsCapable,
+            hasActiveSim = hasActiveSim,
+            hasSendSmsPermission = hasSendSms
+        )
+    }
+}

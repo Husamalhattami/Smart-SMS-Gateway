@@ -145,8 +145,68 @@ object PhoneNumberNormalizer {
         }
     }
 
+    fun buildRewardMessageBody(
+        recipientName: String?,
+        rewardType: String?,
+        rewardValue: String?,
+        rewardReason: String?,
+        rewardDetails: String?,
+        customMessage: String? = null
+    ): String {
+        val cleanName = sanitizeField(recipientName, 40)
+        val cleanType = sanitizeField(rewardType, 40)
+        val cleanValue = sanitizeField(rewardValue, 32)
+        val cleanReason = sanitizeField(rewardReason, 80)
+        val cleanDetails = sanitizeField(rewardDetails, 120)
+        val cleanCustom = sanitizeField(customMessage, 320, preserveNewlines = true)
+
+        if (cleanType.isBlank() && cleanValue.isBlank() && cleanCustom.isNotBlank()) {
+            val header = if (cleanCustom.contains("حساب العامل الذكي")) "" else "تطبيق حساب العامل الذكي\n"
+            return "$header$cleanCustom".trim()
+        }
+
+        val rewardLabel = listOfNotNull(
+            cleanType.takeIf { it.isNotBlank() },
+            cleanValue.takeIf { it.isNotBlank() }
+        ).joinToString(" - ").ifBlank { "مكافأة" }
+
+        return buildList {
+            add("حساب العامل الذكي")
+            if (cleanName.isNotBlank()) add("عزيزي $cleanName، تم منحك مكافأة: $rewardLabel")
+            else add("تم منحك مكافأة: $rewardLabel")
+            if (cleanReason.isNotBlank()) add("السبب: $cleanReason")
+            if (cleanDetails.isNotBlank()) add("التفاصيل: $cleanDetails")
+            else if (cleanCustom.isNotBlank()) add(cleanCustom)
+        }.joinToString("\n")
+    }
+
+    fun sanitizeField(raw: String?, maxLen: Int, preserveNewlines: Boolean = false): String {
+        if (raw.isNullOrBlank()) return ""
+        val cleaned = if (preserveNewlines) {
+            raw.replace("\r\n", "\n")
+                .replace(Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]"), "")
+        } else {
+            raw.replace(Regex("[\\r\\n\\t]+"), " ")
+                .replace(Regex("[\\u0000-\\u001F\\u007F]"), "")
+        }.trim()
+        return if (cleaned.length > maxLen) cleaned.take(maxLen).trimEnd() else cleaned
+    }
+
     fun maskCode(code: String): String {
         if (code.length <= 2) return "**"
         return "*".repeat(code.length - 2) + code.takeLast(2)
+    }
+
+    /**
+     * Masks phone numbers in UI logs so personal numbers are protected unless explicitly revealed.
+     * Example: +967771234567 -> +96777****567
+     */
+    fun maskPhoneNumber(phone: String): String {
+        val trimmed = phone.trim()
+        if (trimmed.length <= 5) return "*****"
+        val prefixLen = if (trimmed.startsWith("+")) 6.coerceAtMost(trimmed.length - 3) else 3.coerceAtMost(trimmed.length - 3)
+        val suffixLen = 3.coerceAtMost(trimmed.length - prefixLen)
+        val maskedCount = (trimmed.length - prefixLen - suffixLen).coerceAtLeast(3)
+        return trimmed.take(prefixLen) + "*".repeat(maskedCount) + trimmed.takeLast(suffixLen)
     }
 }

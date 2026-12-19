@@ -6,6 +6,7 @@ import androidx.room.PrimaryKey
 
 enum class SmsMessageType {
     OTP,
+    REWARD,
     RENEWAL,
     CAMPAIGN
 }

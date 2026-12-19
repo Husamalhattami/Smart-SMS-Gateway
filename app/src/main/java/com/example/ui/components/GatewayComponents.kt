@@ -98,6 +98,7 @@ import com.example.ui.theme.EmeraldVibrant
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.TealPrimary
 import com.example.ui.theme.TealPrimaryDark
+import com.example.util.DeviceReadinessState
 import com.example.util.PhoneNormalizationResult
 import com.example.util.PhoneNumberNormalizer
 import java.text.SimpleDateFormat
@@ -114,6 +115,8 @@ fun GatewayHeroBanner(
     lastSyncError: String?,
     onToggleGateway: () -> Unit,
     onSyncNow: () -> Unit,
+    readiness: DeviceReadinessState = DeviceReadinessState(),
+    isConfigured: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "pulse")
@@ -211,6 +214,42 @@ fun GatewayHeroBanner(
                                 color = Color.White,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                // Compact connection state chip row
+                val (connLabel, connDotColor) = when {
+                    !readiness.isOnline -> "غير متصل بالإنترنت" to AmberWarning
+                    !isConfigured -> "بانتظار إعداد Supabase" to Color(0xFFCBD5E1)
+                    !readiness.canDispatchSms -> "الهاتف غير جاهز للإرسال" to AmberWarning
+                    !lastSyncError.isNullOrBlank() -> "خطأ في الاتصال بالخادم" to Color(0xFFFCA5A5)
+                    else -> "متصل وجاهز للإرسال" to EmeraldVibrant
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.2f),
+                        shape = RoundedCornerShape(50)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(connDotColor)
+                            )
+                            Text(
+                                text = connLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White
                             )
                         }
                     }
@@ -564,6 +603,7 @@ fun OtpMessageCard(
     modifier: Modifier = Modifier
 ) {
     var showCode by remember { mutableStateOf(false) }
+    var showPhone by remember { mutableStateOf(false) }
 
     val (statusLabel, statusColor) = when (message.status) {
         OtpStatus.SENT -> "تم الإرسال" to EmeraldVibrant
@@ -576,6 +616,9 @@ fun OtpMessageCard(
     val animatedBadgeColor by animateColorAsState(targetValue = statusColor, label = "badge_color")
     val formattedDate = remember(message.createdAt) {
         SimpleDateFormat("yyyy/MM/dd hh:mm a", Locale("ar")).format(Date(message.createdAt))
+    }
+    val displayedPhone = remember(message.phoneNormalized, showPhone) {
+        if (showPhone) message.phoneNormalized else PhoneNumberNormalizer.maskPhoneNumber(message.phoneNormalized)
     }
 
     Card(
@@ -603,16 +646,32 @@ fun OtpMessageCard(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    // Force LTR for phone numbers so +967... displays properly
-                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                        Text(
-                            text = message.phoneNormalized,
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontFamily = JetBrainsMonoFamily,
-                                fontWeight = FontWeight.Bold
-                            ),
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        // Force LTR for phone numbers so +967... displays properly
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = displayedPhone,
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        IconButton(
+                            onClick = { showPhone = !showPhone },
+                            modifier = Modifier.testTag("toggle_phone_visibility")
+                        ) {
+                            Icon(
+                                imageVector = if (showPhone) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (showPhone) "إخفاء رقم الهاتف" else "إظهار رقم الهاتف",
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
 
@@ -621,6 +680,7 @@ fun OtpMessageCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     val (typeLabel, typeColor) = when (message.messageType) {
+                        "REWARD" -> "مكافأة" to EmeraldVibrant
                         "RENEWAL" -> "تنبيه تجديد" to AmberWarning
                         "CAMPAIGN" -> "حملة تسويقية" to TealPrimary
                         else -> "رمز تحقق" to MaterialTheme.colorScheme.primary

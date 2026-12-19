@@ -14,10 +14,12 @@ import com.example.data.local.GatewayConfig
 import com.example.data.local.MessageCounts
 import com.example.data.local.OtpMessageEntity
 import com.example.data.local.OtpStatus
+import com.example.data.local.SmsMessageType
 import com.example.data.local.SupabaseKeySecurity
 import com.example.service.GatewayWatchdogJobService
 import com.example.service.OtpGatewayService
 import com.example.sms.SimSlotInfo
+import com.example.util.DeviceReadinessState
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -31,6 +33,7 @@ import kotlinx.coroutines.launch
 enum class LogFilter(val labelArabic: String) {
     ALL("الكل"),
     OTP("رموز التحقق"),
+    REWARDS("المكافآت"),
     MARKETING("الحملات والتجديد"),
     SENT("المرسلة"),
     PENDING("المعلقة"),
@@ -61,6 +64,7 @@ data class GatewayUiState(
     val isSyncing: Boolean = false,
     val sims: List<SimSlotInfo> = emptyList(),
     val permissions: PermissionStatusState = PermissionStatusState(),
+    val readiness: DeviceReadinessState = DeviceReadinessState(),
     val isTestingConnection: Boolean = false,
     val connectionTestMessage: String? = null,
     val connectionTestSuccess: Boolean? = null,
@@ -81,6 +85,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
     private val _searchQuery = MutableStateFlow("")
     private val _sims = MutableStateFlow<List<SimSlotInfo>>(emptyList())
     private val _permissions = MutableStateFlow(PermissionStatusState())
+    private val _readiness = MutableStateFlow(DeviceReadinessState())
     private val _hasStoredApiKey = MutableStateFlow(secretStorage.hasApiKey())
     private val _hasStoredGatewayToken = MutableStateFlow(secretStorage.hasGatewayFunctionToken())
     private val _isTestingConnection = MutableStateFlow(false)
@@ -127,8 +132,9 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         val filtered = allMessages.filter { msg ->
             val matchesFilter = when (filter) {
                 LogFilter.ALL -> true
-                LogFilter.OTP -> msg.messageType == "OTP"
-                LogFilter.MARKETING -> msg.messageType == "RENEWAL" || msg.messageType == "CAMPAIGN"
+                LogFilter.OTP -> msg.messageType == SmsMessageType.OTP.name
+                LogFilter.REWARDS -> msg.messageType == SmsMessageType.REWARD.name
+                LogFilter.MARKETING -> msg.messageType == SmsMessageType.RENEWAL.name || msg.messageType == SmsMessageType.CAMPAIGN.name
                 LogFilter.SENT -> msg.status == OtpStatus.SENT
                 LogFilter.PENDING -> msg.status == OtpStatus.PENDING ||
                     msg.status == OtpStatus.SENDING ||
@@ -158,6 +164,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
             isSyncing = syncing,
             sims = simList,
             permissions = permState,
+            readiness = _readiness.value,
             isTestingConnection = testingConn,
             connectionTestMessage = connMsg,
             connectionTestSuccess = connSuccess,
@@ -197,6 +204,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
             hasPostNotifications = hasNotif,
             isBatteryOptimizationIgnored = batteryIgnored
         )
+        _readiness.value = app.readinessChecker.check()
         _sims.value = simCardManager.getActiveSims().sims
         _hasStoredApiKey.value = secretStorage.hasApiKey()
         _hasStoredGatewayToken.value = secretStorage.hasGatewayFunctionToken()
@@ -354,9 +362,13 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
 
     fun retryMessage(id: String) {
         viewModelScope.launch {
-            engine.retryMessage(id)
-            engine.runCycle()
-            _snackbarEvents.emit("تمت إعادة جدولة الرسالة للإرسال")
+            val queued = engine.retryMessage(id)
+            if (queued) {
+                engine.runCycle()
+                _snackbarEvents.emit("تمت إعادة جدولة الرسالة الفاشلة للإرسال دون تكرار")
+            } else {
+                _snackbarEvents.emit("لا يمكن إعادة إرسال رسالة تم إرسالها أو يجري إرسالها حالياً")
+            }
         }
     }
 
@@ -383,11 +395,21 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
 
     companion object {
         val SUPABASE_SQL_SCHEMA = """
+            -- جدول طلبات الإرسال الموحد (OTP + رسائل المكافآت)
+            -- لا يعدّل تطبيق SMS Gateway الاشتراكات أو المكافآت مطلقاً
             CREATE TABLE IF NOT EXISTS public.otp_requests (
               id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
               phone text NOT NULL,
-              otp_code text NOT NULL,
+              otp_code text,
               message text,
+              request_type text NOT NULL DEFAULT 'otp', -- 'otp' أو 'reward'
+              recipient_name text,
+              reward_type text,
+              reward_value text,
+              reward_reason text,
+              reward_details text,
+              source_app text DEFAULT 'smart_worker',
+              is_authorized boolean NOT NULL DEFAULT true,
               status text NOT NULL DEFAULT 'pending',
               retry_count integer NOT NULL DEFAULT 0,
               error_message text,

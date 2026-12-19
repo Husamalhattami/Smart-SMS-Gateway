@@ -12,6 +12,7 @@ import com.example.data.remote.SupabaseClient
 import com.example.sms.AndroidSmsDispatcher
 import com.example.sms.OtpGatewayEngine
 import com.example.sms.SimCardManager
+import com.example.util.DeviceReadinessChecker
 
 class OtpGatewayApp : Application() {
 
@@ -27,6 +28,8 @@ class OtpGatewayApp : Application() {
         private set
     lateinit var smsDispatcher: AndroidSmsDispatcher
         private set
+    lateinit var readinessChecker: DeviceReadinessChecker
+        private set
     lateinit var engine: OtpGatewayEngine
         private set
 
@@ -38,6 +41,7 @@ class OtpGatewayApp : Application() {
         supabaseClient = SupabaseClient()
         simCardManager = SimCardManager(this)
         smsDispatcher = AndroidSmsDispatcher(this)
+        readinessChecker = DeviceReadinessChecker(this)
         engine = OtpGatewayEngine(
             dao = database.otpMessageDao(),
             preferences = preferences,
@@ -46,7 +50,8 @@ class OtpGatewayApp : Application() {
             smsDispatcher = smsDispatcher,
             simCardManager = simCardManager,
             campaignDao = database.campaignDao(),
-            optOutDao = database.optOutDao()
+            optOutDao = database.optOutDao(),
+            readinessProvider = readinessChecker
         )
         createNotificationChannel()
     }

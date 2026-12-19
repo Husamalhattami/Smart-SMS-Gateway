@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Sms
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -38,6 +39,7 @@ import com.example.ui.components.GatewayHeroBanner
 import com.example.ui.components.OtpMessageCard
 import com.example.ui.components.PermissionsReadinessCard
 import com.example.ui.components.StatsBentoRow
+import com.example.ui.theme.AmberWarning
 
 @Composable
 fun DashboardScreen(
@@ -83,8 +85,40 @@ fun DashboardScreen(
                     lastSyncAt = state.config.lastSyncAt,
                     lastSyncError = state.config.lastSyncError,
                     onToggleGateway = onToggleGateway,
-                    onSyncNow = onSyncNow
+                    onSyncNow = onSyncNow,
+                    readiness = state.readiness,
+                    isConfigured = state.config.supabaseUrl.isNotBlank() && state.hasStoredApiKey
                 )
+
+                val readinessIssue = state.readiness.offlineReasonArabic
+                    ?: state.readiness.smsUnavailableReasonArabic
+                if (readinessIssue != null && state.permissions.hasSendSms) {
+                    Surface(
+                        color = AmberWarning.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.35f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.WifiOff,
+                                contentDescription = null,
+                                tint = AmberWarning,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = readinessIssue,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
 
                 PermissionsReadinessCard(
                     permissions = state.permissions,

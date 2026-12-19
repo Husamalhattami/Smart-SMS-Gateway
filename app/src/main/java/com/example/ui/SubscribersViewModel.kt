@@ -495,9 +495,13 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
 
     fun retryMessage(id: String) {
         viewModelScope.launch {
-            engine.retryMessage(id)
-            engine.runCycle()
-            _snackbarEvents.emit("تمت إعادة جدولة الرسالة للإرسال")
+            val queued = engine.retryMessage(id)
+            if (queued) {
+                engine.runCycle()
+                _snackbarEvents.emit("تمت إعادة جدولة الرسالة للإرسال")
+            } else {
+                _snackbarEvents.emit("لا يمكن إعادة إرسال رسالة مرسلة مسبقاً")
+            }
         }
     }
 

@@ -67,7 +67,7 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
             val parts = if (body.length <= singleSegmentMax) {
                 arrayListOf(body)
             } else {
-                smsManager.divideMessage(body)
+                divideMessageSafely(smsManager, body, isBasicAscii)
             }
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
@@ -159,6 +159,24 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
                 isPermanent = false
             )
         }
+    }
+
+    private fun divideMessageSafely(
+        smsManager: SmsManager,
+        body: String,
+        isBasicAscii: Boolean
+    ): ArrayList<String> {
+        val platformParts = runCatching { smsManager.divideMessage(body) }.getOrNull()
+        if (!platformParts.isNullOrEmpty()) return platformParts
+        val chunkSize = if (isBasicAscii) 153 else 67
+        val chunks = ArrayList<String>()
+        var idx = 0
+        while (idx < body.length) {
+            val end = (idx + chunkSize).coerceAtMost(body.length)
+            chunks.add(body.substring(idx, end))
+            idx = end
+        }
+        return chunks
     }
 
     @Suppress("DEPRECATION")
