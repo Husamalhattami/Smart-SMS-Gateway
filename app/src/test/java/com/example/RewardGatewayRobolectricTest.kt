@@ -441,7 +441,7 @@ class RewardGatewayRobolectricTest {
         """.trimIndent()
 
         val summary = engine.runCycle()
-        assertEquals(1, summary.fetchedCount)
+        assertEquals("error=${summary.error}, calls=${interceptor.calls}", 1, summary.fetchedCount)
         assertEquals(1, summary.dispatchedCount)
 
         engine.handleSentBroadcast("remote-edge-reward-1", Activity.RESULT_OK, -1, true)

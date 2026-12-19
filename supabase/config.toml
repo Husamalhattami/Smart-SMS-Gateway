@@ -1,2 +1,5 @@
 [functions.get-subscribers]
 verify_jwt = false
+
+[functions.reward-sms-gateway]
+verify_jwt = false

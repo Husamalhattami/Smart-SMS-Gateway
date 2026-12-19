@@ -335,6 +335,7 @@ fun OtpGatewayRootScreen(
                             state = state,
                             initialApiKey = remember { viewModel.getStoredApiKey() },
                             initialGatewayToken = remember { viewModel.getStoredGatewayToken() },
+                            initialRewardToken = remember { viewModel.getStoredRewardToken() },
                             onSelectSim = viewModel::selectSim,
                             onRequestPhoneState = { phoneStateLauncher.launch(Manifest.permission.READ_PHONE_STATE) },
                             onSaveSettings = { url, key, table, phoneCol, codeCol, msgCol, statusCol, poll, retries, tpl, boot ->
@@ -348,6 +349,8 @@ fun OtpGatewayRootScreen(
                                 )
                                 viewModel.refreshSecretFlags()
                             },
+                            onSaveRewardSettings = viewModel::saveRewardGatewaySettings,
+                            onTestRewardConnection = viewModel::testRewardGatewayConnection,
                             onOpenSqlGuide = { showSqlGuideDialog = true },
                             onOpenCoordinationSqlGuide = { showCoordSqlGuideDialog = true },
                             onOpenEdgeFunctionGuide = { showEdgeFunctionGuideDialog = true }

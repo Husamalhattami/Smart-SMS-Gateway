@@ -23,6 +23,11 @@ interface SecretStorage {
     fun getGatewayFunctionToken(): String
     fun hasGatewayFunctionToken(): Boolean
     fun clearGatewayFunctionToken()
+
+    fun saveRewardGatewayToken(token: String) {}
+    fun getRewardGatewayToken(): String = ""
+    fun hasRewardGatewayToken(): Boolean = false
+    fun clearRewardGatewayToken() {}
 }
 
 object SupabaseKeySecurity {
@@ -83,6 +88,20 @@ class AndroidKeystoreSecretStorage(context: Context) : SecretStorage {
 
     override fun clearGatewayFunctionToken() {
         prefs.edit().remove(FN_TOKEN_CIPHERTEXT).remove(FN_TOKEN_IV).apply()
+    }
+
+    override fun saveRewardGatewayToken(token: String) {
+        saveEncryptedValue(token, REWARD_TOKEN_CIPHERTEXT, REWARD_TOKEN_IV)
+    }
+
+    override fun getRewardGatewayToken(): String =
+        getDecryptedValue(REWARD_TOKEN_CIPHERTEXT, REWARD_TOKEN_IV)
+
+    override fun hasRewardGatewayToken(): Boolean =
+        !prefs.getString(REWARD_TOKEN_CIPHERTEXT, null).isNullOrEmpty()
+
+    override fun clearRewardGatewayToken() {
+        prefs.edit().remove(REWARD_TOKEN_CIPHERTEXT).remove(REWARD_TOKEN_IV).apply()
     }
 
     private fun saveEncryptedValue(rawValue: String, cipherKey: String, ivKey: String) {
@@ -151,5 +170,7 @@ class AndroidKeystoreSecretStorage(context: Context) : SecretStorage {
         private const val KEY_IV = "supabase_api_key_iv"
         private const val FN_TOKEN_CIPHERTEXT = "gateway_fn_token_enc"
         private const val FN_TOKEN_IV = "gateway_fn_token_iv"
+        private const val REWARD_TOKEN_CIPHERTEXT = "reward_gw_token_enc"
+        private const val REWARD_TOKEN_IV = "reward_gw_token_iv"
     }
 }

@@ -47,7 +47,10 @@ data class GatewayConfig(
     val subOptOutColumn: String = DEFAULT_OPT_OUT_COLUMN,
     val renewalTemplate: String = DEFAULT_RENEWAL_TEMPLATE,
     val edgeFunctionName: String = DEFAULT_EDGE_FUNCTION_NAME,
-    val useEdgeFunctionForSubscribers: Boolean = true
+    val useEdgeFunctionForSubscribers: Boolean = true,
+    // Independent reward SMS queue (public.reward_sms_requests via reward-sms-gateway)
+    val rewardGatewayEnabled: Boolean = false,
+    val rewardFunctionName: String = DEFAULT_REWARD_FUNCTION_NAME
 ) {
     companion object {
         const val DEFAULT_PROFILES_TABLE = "profiles"
@@ -61,6 +64,7 @@ data class GatewayConfig(
         const val DEFAULT_STATUS_COLUMN = "status"
         const val DEFAULT_OPT_OUT_COLUMN = "marketing_opt_out"
         const val DEFAULT_EDGE_FUNCTION_NAME = "get-subscribers"
+        const val DEFAULT_REWARD_FUNCTION_NAME = "reward-sms-gateway"
         const val DEFAULT_RENEWAL_TEMPLATE =
             "مرحبًا بك 🌟\nنود إشعارك بأن باقتك الحالية في تطبيق حساب العامل الذكي قاربت على الانتهاء.\nيرجى تجديد باقتك قبل انتهاء صلاحيتها لضمان استمرار الاستفادة من خدمات التطبيق دون انقطاع.\nشكرًا لثقتك بنا ❤️"
     }
@@ -98,6 +102,8 @@ class GatewayPreferences(private val context: Context) {
         val RENEWAL_TEMPLATE = stringPreferencesKey("renewal_template")
         val EDGE_FUNCTION_NAME = stringPreferencesKey("edge_function_name")
         val USE_EDGE_FUNCTION = booleanPreferencesKey("use_edge_function_for_subscribers")
+        val REWARD_GATEWAY_ENABLED = booleanPreferencesKey("reward_gateway_enabled")
+        val REWARD_FUNCTION_NAME = stringPreferencesKey("reward_function_name")
 
         // Legacy keys kept only to auto-migrate away from old "subscribers" table
         val LEGACY_SUBSCRIBERS_TABLE = stringPreferencesKey("subscribers_table")
@@ -189,7 +195,11 @@ class GatewayPreferences(private val context: Context) {
             edgeFunctionName = prefs[Keys.EDGE_FUNCTION_NAME]?.trim()?.ifBlank {
                 GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME
             } ?: GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME,
-            useEdgeFunctionForSubscribers = prefs[Keys.USE_EDGE_FUNCTION] ?: true
+            useEdgeFunctionForSubscribers = prefs[Keys.USE_EDGE_FUNCTION] ?: true,
+            rewardGatewayEnabled = prefs[Keys.REWARD_GATEWAY_ENABLED] ?: false,
+            rewardFunctionName = prefs[Keys.REWARD_FUNCTION_NAME]?.trim()?.ifBlank {
+                GatewayConfig.DEFAULT_REWARD_FUNCTION_NAME
+            } ?: GatewayConfig.DEFAULT_REWARD_FUNCTION_NAME
         )
     }
 
@@ -278,6 +288,18 @@ class GatewayPreferences(private val context: Context) {
 
     suspend fun setGatewayEnabled(enabled: Boolean) {
         context.gatewayDataStore.edit { it[Keys.GATEWAY_ENABLED] = enabled }
+    }
+
+    suspend fun updateRewardGatewaySettings(
+        enabled: Boolean,
+        functionName: String
+    ) {
+        context.gatewayDataStore.edit { prefs ->
+            prefs[Keys.REWARD_GATEWAY_ENABLED] = enabled
+            prefs[Keys.REWARD_FUNCTION_NAME] = functionName.trim().ifBlank {
+                GatewayConfig.DEFAULT_REWARD_FUNCTION_NAME
+            }
+        }
     }
 
     suspend fun recordSyncResult(timestamp: Long, error: String?) {

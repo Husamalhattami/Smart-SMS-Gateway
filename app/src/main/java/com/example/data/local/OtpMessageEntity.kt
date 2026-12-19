@@ -11,6 +11,11 @@ enum class SmsMessageType {
     CAMPAIGN
 }
 
+enum class SmsSourceQueue {
+    OTP_REQUESTS,
+    REWARD_SMS_REQUESTS
+}
+
 @Entity(
     tableName = "otp_messages",
     indices = [
@@ -43,7 +48,10 @@ data class OtpMessageEntity(
     val nextRetryAt: Long? = null,
     val messageType: String = SmsMessageType.OTP.name,
     val campaignId: String? = null,
-    val recipientName: String? = null
+    val recipientName: String? = null,
+    val sourceQueue: String = SmsSourceQueue.OTP_REQUESTS.name,
+    val remoteRequestId: String? = null,
+    val externalMessageId: String? = null
 )
 
 data class MessageCounts(

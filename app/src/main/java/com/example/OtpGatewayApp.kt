@@ -8,6 +8,7 @@ import com.example.data.local.AndroidKeystoreSecretStorage
 import com.example.data.local.AppDatabase
 import com.example.data.local.GatewayPreferences
 import com.example.data.local.SecretStorage
+import com.example.data.remote.RewardSmsGatewayClient
 import com.example.data.remote.SupabaseClient
 import com.example.sms.AndroidSmsDispatcher
 import com.example.sms.OtpGatewayEngine
@@ -24,6 +25,8 @@ class OtpGatewayApp : Application() {
         private set
     lateinit var supabaseClient: SupabaseClient
         private set
+    lateinit var rewardGatewayClient: RewardSmsGatewayClient
+        private set
     lateinit var simCardManager: SimCardManager
         private set
     lateinit var smsDispatcher: AndroidSmsDispatcher
@@ -39,6 +42,7 @@ class OtpGatewayApp : Application() {
         preferences = GatewayPreferences(this)
         secretStorage = AndroidKeystoreSecretStorage(this)
         supabaseClient = SupabaseClient()
+        rewardGatewayClient = RewardSmsGatewayClient()
         simCardManager = SimCardManager(this)
         smsDispatcher = AndroidSmsDispatcher(this)
         readinessChecker = DeviceReadinessChecker(this)
@@ -51,7 +55,8 @@ class OtpGatewayApp : Application() {
             simCardManager = simCardManager,
             campaignDao = database.campaignDao(),
             optOutDao = database.optOutDao(),
-            readinessProvider = readinessChecker
+            readinessProvider = readinessChecker,
+            rewardGatewayClient = rewardGatewayClient
         )
         createNotificationChannel()
     }

@@ -1,0 +1,412 @@
+package com.example
+
+import android.Manifest
+import android.app.Activity
+import android.app.Application
+import android.content.pm.PackageManager
+import android.telephony.TelephonyManager
+import androidx.room.Room
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.AppDatabase
+import com.example.data.local.GatewayConfig
+import com.example.data.local.GatewayPreferences
+import com.example.data.local.OtpStatus
+import com.example.data.local.SecretStorage
+import com.example.data.local.SmsMessageType
+import com.example.data.local.SmsSourceQueue
+import com.example.data.remote.RewardSmsGatewayClient
+import com.example.data.remote.SupabaseClient
+import com.example.sms.AndroidSmsDispatcher
+import com.example.sms.OtpGatewayEngine
+import com.example.sms.SimCardManager
+import com.example.util.DeviceReadinessState
+import kotlinx.coroutines.test.runTest
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+import java.util.concurrent.atomic.AtomicLong
+
+private class QueueSecretStorage(
+    private var apiKey: String = "test-anon-key",
+    private var fnToken: String = "",
+    private var rewardToken: String = "reward-secret-token-1234567890"
+) : SecretStorage {
+    override fun saveSupabaseApiKey(apiKey: String) { this.apiKey = apiKey }
+    override fun getSupabaseApiKey(): String = apiKey
+    override fun hasApiKey(): Boolean = apiKey.isNotBlank()
+    override fun clearApiKey() { apiKey = "" }
+
+    override fun saveGatewayFunctionToken(token: String) { fnToken = token }
+    override fun getGatewayFunctionToken(): String = fnToken
+    override fun hasGatewayFunctionToken(): Boolean = fnToken.isNotBlank()
+    override fun clearGatewayFunctionToken() { fnToken = "" }
+
+    override fun saveRewardGatewayToken(token: String) { rewardToken = token }
+    override fun getRewardGatewayToken(): String = rewardToken
+    override fun hasRewardGatewayToken(): Boolean = rewardToken.isNotBlank()
+    override fun clearRewardGatewayToken() { rewardToken = "" }
+}
+
+private data class QueueCall(
+    val method: String,
+    val url: String,
+    val token: String?,
+    val body: String
+)
+
+private class DualQueueMockInterceptor : Interceptor {
+    var otpPendingJson = "[]"
+    var rewardPendingJson = "[]"
+    val calls = mutableListOf<QueueCall>()
+
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val req = chain.request()
+        val url = req.url.toString()
+        val method = req.method
+        val buf = Buffer()
+        req.body?.writeTo(buf)
+        val reqBody = buf.readUtf8()
+        calls.add(QueueCall(method, url, req.header("x-gateway-token"), reqBody))
+
+        val (code, body) = when {
+            url.contains("/functions/v1/reward-sms-gateway") -> {
+                when {
+                    reqBody.contains("\"action\":\"fetch_pending_rewards\"") -> {
+                        200 to """{"requests":$rewardPendingJson}"""
+                    }
+                    reqBody.contains("\"action\":\"claim_reward_request\"") -> {
+                        rewardPendingJson = "[]"
+                        200 to """{"claimed":true}"""
+                    }
+                    reqBody.contains("\"action\":\"report_reward_status\"") -> {
+                        200 to """{"updated":true}"""
+                    }
+                    else -> 400 to """{"code":"UNKNOWN_ACTION"}"""
+                }
+            }
+            url.contains("/rest/v1/otp_requests") && method == "GET" -> 200 to otpPendingJson
+            url.contains("/rest/v1/otp_requests") && method == "PATCH" && url.contains("status=eq.pending") -> {
+                otpPendingJson = "[]"
+                200 to """[{"id":"1","status":"processing"}]"""
+            }
+            url.contains("/rest/v1/otp_requests") && method == "PATCH" -> 200 to """[{"id":"1"}]"""
+            else -> 404 to """{"code":"NOT_FOUND"}"""
+        }
+
+        return Response.Builder()
+            .request(req)
+            .protocol(Protocol.HTTP_1_1)
+            .code(code)
+            .message("OK")
+            .body(body.toResponseBody("application/json".toMediaType()))
+            .build()
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class RewardSmsRequestsQueueRobolectricTest {
+
+    private lateinit var context: Application
+    private lateinit var db: AppDatabase
+    private lateinit var prefs: GatewayPreferences
+    private lateinit var interceptor: DualQueueMockInterceptor
+    private lateinit var engine: OtpGatewayEngine
+    private val fakeClock = AtomicLong(1_700_000_000_000L)
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        Shadows.shadowOf(context).grantPermissions(
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.READ_PHONE_STATE
+        )
+        Shadows.shadowOf(context.packageManager)
+            .setSystemFeature(PackageManager.FEATURE_TELEPHONY, true)
+        Shadows.shadowOf(context.packageManager)
+            .setSystemFeature(PackageManager.FEATURE_TELEPHONY_MESSAGING, true)
+        Shadows.shadowOf(context.getSystemService(TelephonyManager::class.java))?.apply {
+            setIsSmsCapable(true)
+            setDeviceSmsCapable(true)
+        }
+
+        db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        prefs = GatewayPreferences(context)
+        interceptor = DualQueueMockInterceptor()
+        val okHttp = OkHttpClient.Builder().addInterceptor(interceptor).build()
+
+        engine = OtpGatewayEngine(
+            dao = db.otpMessageDao(),
+            preferences = prefs,
+            secretStorage = QueueSecretStorage(),
+            supabaseClient = SupabaseClient(okHttp),
+            smsDispatcher = AndroidSmsDispatcher(context),
+            simCardManager = SimCardManager(context),
+            readinessProvider = { DeviceReadinessState() },
+            rewardGatewayClient = RewardSmsGatewayClient(okHttp),
+            clock = { fakeClock.get() },
+            batchPaceDelayMs = 0L
+        )
+    }
+
+    @After
+    fun tearDown() {
+        db.close()
+    }
+
+    private suspend fun configureBothQueues() {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 10,
+            maxRetries = 3,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+        prefs.updateRewardGatewaySettings(
+            enabled = true,
+            functionName = "reward-sms-gateway"
+        )
+    }
+
+    @Test
+    fun `otp row id 1 and reward row id 1 do not collide and sync to separate endpoints with expected status casing`() = runTest {
+        configureBothQueues()
+        interceptor.otpPendingJson = """[{"id":"1","phone":"771111111","otp_code":"112233","status":"pending"}]"""
+        interceptor.rewardPendingJson = """
+            [{
+              "id": "1",
+              "request_id": "req-abc-001",
+              "phone": "772222222",
+              "recipient_name": "سعيد علي",
+              "reward_type": "رصيد",
+              "reward_value": "1000 ريال",
+              "reward_reason": "أفضل أداء",
+              "reward_details": "تُستخدم داخل التطبيق",
+              "source_app": "smart_worker",
+              "is_authorized": true,
+              "status": "PENDING",
+              "retry_count": 0,
+              "max_retries": 3
+            }]
+        """.trimIndent()
+
+        val summary = engine.runCycle()
+        assertEquals(2, summary.fetchedCount)
+        assertEquals(2, summary.dispatchedCount)
+
+        val otpEntity = db.otpMessageDao().getByRemoteId("1")
+        val rewardEntity = db.otpMessageDao().getByRemoteId("reward:1")
+        assertNotNull(otpEntity)
+        assertNotNull(rewardEntity)
+        assertEquals(SmsSourceQueue.OTP_REQUESTS.name, otpEntity!!.sourceQueue)
+        assertEquals(SmsSourceQueue.REWARD_SMS_REQUESTS.name, rewardEntity!!.sourceQueue)
+        assertEquals(SmsMessageType.REWARD.name, rewardEntity.messageType)
+        assertEquals("gw-rwd-req-abc-001", rewardEntity.externalMessageId)
+
+        engine.handleSentBroadcast(otpEntity.id, Activity.RESULT_OK, -1, true)
+        engine.handleSentBroadcast(rewardEntity.id, Activity.RESULT_OK, -1, true)
+
+        assertTrue(interceptor.calls.any {
+            it.url.contains("/rest/v1/otp_requests") && it.body.contains("\"sent\"")
+        })
+        assertTrue(interceptor.calls.any {
+            it.url.contains("/functions/v1/reward-sms-gateway") &&
+                it.token == "reward-secret-token-1234567890" &&
+                it.body.contains("\"status\":\"SENT\"") &&
+                it.body.contains("\"externalMessageId\":\"gw-rwd-req-abc-001\"") &&
+                it.body.contains("\"sentAtIso\"")
+        })
+
+        // A RETRY row arriving for an already-SENT reward must NEVER be claimed or re-sent
+        interceptor.rewardPendingJson = """
+            [{
+              "id": "1",
+              "request_id": "req-abc-001",
+              "phone": "772222222",
+              "reward_type": "رصيد",
+              "reward_value": "1000 ريال",
+              "status": "RETRY",
+              "retry_count": 1,
+              "max_retries": 3
+            }]
+        """.trimIndent()
+        val dedupCycle = engine.runCycle()
+        assertEquals(0, dedupCycle.fetchedCount)
+        assertEquals(0, dedupCycle.dispatchedCount)
+    }
+
+    @Test
+    fun `reward queue rejects unauthorized request and never dispatches SMS`() = runTest {
+        configureBothQueues()
+        interceptor.rewardPendingJson = """
+            [{
+              "id": "99",
+              "phone": "773333333",
+              "recipient_name": "مستخدم",
+              "reward_type": "رصيد",
+              "reward_value": "5000",
+              "source_app": "evil_app",
+              "is_authorized": false,
+              "status": "PENDING"
+            }]
+        """.trimIndent()
+
+        val summary = engine.runCycle()
+        assertEquals(1, summary.fetchedCount)
+        assertEquals(0, summary.dispatchedCount)
+
+        val rejected = db.otpMessageDao().getByRemoteId("reward:99")!!
+        assertEquals(OtpStatus.FAILED, rejected.status)
+        assertTrue(rejected.syncedToSupabase)
+        assertTrue(interceptor.calls.any {
+            it.url.contains("/functions/v1/reward-sms-gateway") &&
+                it.body.contains("\"status\":\"FAILED\"")
+        })
+    }
+
+    @Test
+    fun `reward gateway client refuses service_role key`() {
+        val client = RewardSmsGatewayClient()
+        val err = client.validateConfig(
+            config = GatewayConfig(supabaseUrl = "https://demo.supabase.co"),
+            anonApiKey = "sb_secret_123456",
+            rewardToken = "reward-secret-token-1234567890"
+        )
+        assertNotNull(err)
+        assertFalse(err!!.isBlank())
+        val errToken = client.validateConfig(
+            config = GatewayConfig(supabaseUrl = "https://demo.supabase.co"),
+            anonApiKey = "anon-public-key",
+            rewardToken = "sb_secret_987654"
+        )
+        assertNotNull(errToken)
+    }
+
+    @Test
+    fun `room MIGRATION_2_3 preserves existing OTP rows and adds reward queue columns`() {
+        val dbName = "test_migration_2_3.db"
+        context.deleteDatabase(dbName)
+        val callback = object : SupportSQLiteOpenHelper.Callback(2) {
+            override fun onCreate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS otp_messages (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        remoteId TEXT,
+                        phoneRaw TEXT NOT NULL,
+                        phoneNormalized TEXT NOT NULL,
+                        otpCode TEXT NOT NULL,
+                        messageBody TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        retryCount INTEGER NOT NULL,
+                        maxRetries INTEGER NOT NULL,
+                        lastError TEXT,
+                        simSubscriptionId INTEGER NOT NULL,
+                        simLabel TEXT,
+                        smsDispatched INTEGER NOT NULL,
+                        isTestMessage INTEGER NOT NULL,
+                        syncedToSupabase INTEGER NOT NULL,
+                        createdAt INTEGER NOT NULL,
+                        updatedAt INTEGER NOT NULL,
+                        sentAt INTEGER,
+                        deliveredAt INTEGER,
+                        nextRetryAt INTEGER,
+                        messageType TEXT NOT NULL,
+                        campaignId TEXT,
+                        recipientName TEXT
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_otp_messages_remoteId ON otp_messages (remoteId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_otp_messages_status_nextRetryAt ON otp_messages (status, nextRetryAt)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_otp_messages_createdAt ON otp_messages (createdAt)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_otp_messages_campaignId_phoneNormalized ON otp_messages (campaignId, phoneNormalized)")
+                db.execSQL(
+                    """
+                    INSERT INTO otp_messages (
+                        id, remoteId, phoneRaw, phoneNormalized, otpCode, messageBody, status,
+                        retryCount, maxRetries, simSubscriptionId, smsDispatched, isTestMessage,
+                        syncedToSupabase, createdAt, updatedAt, messageType
+                    ) VALUES (
+                        'remote-legacy-1', 'legacy-1', '771234567', '+967771234567', '445566', 'رمزك 445566', 'SENT',
+                        0, 3, -1, 1, 0, 1, 1000, 1000, 'OTP'
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS campaigns (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        messageBody TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        targetAudienceLabel TEXT NOT NULL,
+                        totalRecipients INTEGER NOT NULL,
+                        skippedOptOutCount INTEGER NOT NULL,
+                        skippedDuplicateOrInvalidCount INTEGER NOT NULL,
+                        createdAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS sms_opt_outs (
+                        phoneNormalized TEXT NOT NULL PRIMARY KEY,
+                        subscriberName TEXT NOT NULL,
+                        reason TEXT,
+                        optedOutAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+            override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+        }
+
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(callback)
+                .build()
+        )
+        helper.writableDatabase.close()
+
+        val migrated = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
+            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
+            .allowMainThreadQueries()
+            .build()
+
+        val cursor = migrated.openHelper.readableDatabase.query("SELECT id, sourceQueue, externalMessageId FROM otp_messages WHERE id = 'remote-legacy-1'")
+        assertTrue(cursor.moveToFirst())
+        assertEquals("remote-legacy-1", cursor.getString(0))
+        assertEquals(SmsSourceQueue.OTP_REQUESTS.name, cursor.getString(1))
+        assertTrue(cursor.isNull(2))
+        cursor.close()
+        migrated.close()
+        context.deleteDatabase(dbName)
+    }
+}

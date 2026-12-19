@@ -840,6 +840,14 @@ fun OtpMessageCard(
                 }
             }
 
+            if (!message.externalMessageId.isNullOrBlank()) {
+                Text(
+                    text = "معرّف التتبع الداخلي: ${message.externalMessageId} (معرّف بوابة داخلي وليس معرّف شركة الاتصالات)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
             if (!message.lastError.isNullOrBlank()) {
                 Surface(
                     color = CrimsonError.copy(alpha = 0.08f),

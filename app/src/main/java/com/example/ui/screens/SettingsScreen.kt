@@ -79,6 +79,7 @@ fun SettingsScreen(
     state: GatewayUiState,
     initialApiKey: String,
     initialGatewayToken: String = "",
+    initialRewardToken: String = "",
     onSelectSim: (Int) -> Unit,
     onRequestPhoneState: () -> Unit,
     onSaveSettings: (
@@ -118,6 +119,17 @@ fun SettingsScreen(
         edgeFunctionName: String,
         gatewayToken: String
     ) -> Unit,
+    onSaveRewardSettings: (
+        enabled: Boolean,
+        functionName: String,
+        rewardToken: String
+    ) -> Unit = { _, _, _ -> },
+    onTestRewardConnection: (
+        supabaseUrl: String,
+        apiKey: String,
+        functionName: String,
+        rewardToken: String
+    ) -> Unit = { _, _, _, _ -> },
     onOpenSqlGuide: () -> Unit,
     onOpenCoordinationSqlGuide: () -> Unit = {},
     onOpenEdgeFunctionGuide: () -> Unit = {},
@@ -152,6 +164,11 @@ fun SettingsScreen(
     var gatewayToken by remember { mutableStateOf(initialGatewayToken) }
     var showGatewayToken by remember { mutableStateOf(false) }
     var showSubColumns by remember { mutableStateOf(false) }
+
+    var rewardGatewayEnabled by remember { mutableStateOf(state.config.rewardGatewayEnabled) }
+    var rewardFunctionName by remember { mutableStateOf(state.config.rewardFunctionName) }
+    var rewardToken by remember { mutableStateOf(initialRewardToken) }
+    var showRewardToken by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.config.supabaseUrl) {
         if (supabaseUrl.isBlank() && state.config.supabaseUrl.isNotBlank()) {
@@ -840,7 +857,144 @@ fun SettingsScreen(
                     }
                 }
 
-                // 5. Transparent Android Background & SMS Limitations Card
+                // 5. Independent Reward SMS Queue Card (public.reward_sms_requests)
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "بوابة رسائل المكافآت المستقلة",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = "جدول public.reward_sms_requests (منفصل عن OTP)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = rewardGatewayEnabled,
+                                onCheckedChange = { rewardGatewayEnabled = it },
+                                modifier = Modifier.testTag("reward_gateway_enabled_switch")
+                            )
+                        }
+
+                        Surface(
+                            color = EmeraldVibrant.copy(alpha = 0.08f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, EmeraldVibrant.copy(alpha = 0.25f))
+                        ) {
+                            Text(
+                                text = "إرسال رسائل المكافآت وتحديث حالتها فقط (PENDING / RETRY ← SENT / FAILED) دون منح مكافآت أو تعديل الاشتراكات. معرّف external_message_id هو معرّف تتبع داخلي من البوابة وليس معرّف شركة الاتصالات.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            OutlinedTextField(
+                                value = rewardFunctionName,
+                                onValueChange = { rewardFunctionName = it },
+                                label = { Text("Reward Edge Function (reward-sms-gateway)") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("reward_function_name_input")
+                            )
+
+                            OutlinedTextField(
+                                value = rewardToken,
+                                onValueChange = { rewardToken = it },
+                                label = {
+                                    Text(
+                                        if (state.hasStoredRewardToken && rewardToken.isBlank())
+                                            "REWARD_SMS_GATEWAY_TOKEN (محفوظ ومشفّر)"
+                                        else "REWARD_SMS_GATEWAY_TOKEN (رمز الخادم)"
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },
+                                trailingIcon = {
+                                    IconButton(onClick = { showRewardToken = !showRewardToken }) {
+                                        Icon(
+                                            imageVector = if (showRewardToken) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                            contentDescription = "إظهار أو إخفاء رمز بوابة المكافآت"
+                                        )
+                                    }
+                                },
+                                visualTransformation = if (showRewardToken) VisualTransformation.None else PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("reward_gateway_token_input")
+                            )
+                        }
+
+                        state.rewardTestMessage?.let { msg ->
+                            val success = state.rewardTestSuccess == true
+                            Surface(
+                                color = (if (success) EmeraldVibrant else CrimsonError).copy(alpha = 0.1f),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, (if (success) EmeraldVibrant else CrimsonError).copy(alpha = 0.35f))
+                            ) {
+                                Text(
+                                    text = msg,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (success) EmeraldVibrant else CrimsonError,
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                onTestRewardConnection(supabaseUrl, apiKey, rewardFunctionName, rewardToken)
+                            },
+                            enabled = !state.isTestingRewardConnection,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("test_reward_gateway_button"),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            if (state.isTestingRewardConnection) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Default.WifiTethering, contentDescription = null, modifier = Modifier.size(18.dp))
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("اختبار اتصال بوابة المكافآت")
+                        }
+
+                        Button(
+                            onClick = {
+                                onSaveRewardSettings(rewardGatewayEnabled, rewardFunctionName, rewardToken)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("save_reward_gateway_button"),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("حفظ إعدادات المكافآت", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                }
+
+                // 6. Transparent Android Background & SMS Limitations Card
                 AndroidLimitationsCard()
             }
         }

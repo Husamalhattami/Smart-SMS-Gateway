@@ -55,6 +55,7 @@ data class GatewayUiState(
     val apiKeyMaskedInput: String = "",
     val hasStoredApiKey: Boolean = false,
     val hasStoredGatewayToken: Boolean = false,
+    val hasStoredRewardToken: Boolean = false,
     val counts: MessageCounts = MessageCounts(),
     val messages: List<OtpMessageEntity> = emptyList(),
     val filteredMessages: List<OtpMessageEntity> = emptyList(),
@@ -68,6 +69,9 @@ data class GatewayUiState(
     val isTestingConnection: Boolean = false,
     val connectionTestMessage: String? = null,
     val connectionTestSuccess: Boolean? = null,
+    val isTestingRewardConnection: Boolean = false,
+    val rewardTestMessage: String? = null,
+    val rewardTestSuccess: Boolean? = null,
     val isSendingTestSms: Boolean = false
 )
 
@@ -88,9 +92,13 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
     private val _readiness = MutableStateFlow(DeviceReadinessState())
     private val _hasStoredApiKey = MutableStateFlow(secretStorage.hasApiKey())
     private val _hasStoredGatewayToken = MutableStateFlow(secretStorage.hasGatewayFunctionToken())
+    private val _hasStoredRewardToken = MutableStateFlow(secretStorage.hasRewardGatewayToken())
     private val _isTestingConnection = MutableStateFlow(false)
     private val _connectionTestMessage = MutableStateFlow<String?>(null)
     private val _connectionTestSuccess = MutableStateFlow<Boolean?>(null)
+    private val _isTestingRewardConnection = MutableStateFlow(false)
+    private val _rewardTestMessage = MutableStateFlow<String?>(null)
+    private val _rewardTestSuccess = MutableStateFlow<Boolean?>(null)
     private val _isSendingTestSms = MutableStateFlow(false)
 
     private val _snackbarEvents = MutableSharedFlow<String>()
@@ -155,6 +163,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
             config = config,
             hasStoredApiKey = hasApiKey,
             hasStoredGatewayToken = _hasStoredGatewayToken.value,
+            hasStoredRewardToken = _hasStoredRewardToken.value,
             counts = counts,
             messages = allMessages,
             filteredMessages = filtered,
@@ -168,6 +177,9 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
             isTestingConnection = testingConn,
             connectionTestMessage = connMsg,
             connectionTestSuccess = connSuccess,
+            isTestingRewardConnection = _isTestingRewardConnection.value,
+            rewardTestMessage = _rewardTestMessage.value,
+            rewardTestSuccess = _rewardTestSuccess.value,
             isSendingTestSms = sendingTest
         )
     }.stateIn(
@@ -208,16 +220,20 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         _sims.value = simCardManager.getActiveSims().sims
         _hasStoredApiKey.value = secretStorage.hasApiKey()
         _hasStoredGatewayToken.value = secretStorage.hasGatewayFunctionToken()
+        _hasStoredRewardToken.value = secretStorage.hasRewardGatewayToken()
     }
 
     fun refreshSecretFlags() {
         _hasStoredApiKey.value = secretStorage.hasApiKey()
         _hasStoredGatewayToken.value = secretStorage.hasGatewayFunctionToken()
+        _hasStoredRewardToken.value = secretStorage.hasRewardGatewayToken()
     }
 
     fun getStoredApiKey(): String = secretStorage.getSupabaseApiKey()
 
     fun getStoredGatewayToken(): String = secretStorage.getGatewayFunctionToken()
+
+    fun getStoredRewardToken(): String = secretStorage.getRewardGatewayToken()
 
     fun toggleGateway() {
         viewModelScope.launch {
@@ -343,6 +359,60 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                 _connectionTestSuccess.value = false
                 _connectionTestMessage.value = result.exceptionOrNull()?.message
                     ?: "تعذر الاتصال بخادم Supabase"
+            }
+        }
+    }
+
+    fun saveRewardGatewaySettings(
+        enabled: Boolean,
+        functionName: String,
+        rewardTokenInput: String
+    ) {
+        viewModelScope.launch {
+            if (rewardTokenInput.isNotBlank() && SupabaseKeySecurity.isServiceRoleKey(rewardTokenInput)) {
+                _snackbarEvents.emit(SupabaseKeySecurity.SERVICE_ROLE_FORBIDDEN_MESSAGE)
+                return@launch
+            }
+            preferences.updateRewardGatewaySettings(enabled = enabled, functionName = functionName)
+            if (rewardTokenInput.isNotBlank()) {
+                secretStorage.saveRewardGatewayToken(rewardTokenInput)
+            }
+            _hasStoredRewardToken.value = secretStorage.hasRewardGatewayToken()
+            _snackbarEvents.emit("تم حفظ إعدادات بوابة المكافآت وتشفير الرمز بنجاح")
+        }
+    }
+
+    fun testRewardGatewayConnection(
+        supabaseUrl: String,
+        apiKeyInput: String,
+        functionName: String,
+        rewardTokenInput: String
+    ) {
+        viewModelScope.launch {
+            _isTestingRewardConnection.value = true
+            _rewardTestMessage.value = null
+            _rewardTestSuccess.value = null
+
+            val effectiveKey = apiKeyInput.trim().ifBlank { secretStorage.getSupabaseApiKey() }
+            val effectiveToken = rewardTokenInput.trim().ifBlank { secretStorage.getRewardGatewayToken() }
+            val tempConfig = uiState.value.config.copy(
+                supabaseUrl = supabaseUrl.trim().trimEnd('/'),
+                rewardFunctionName = functionName.trim().ifBlank { GatewayConfig.DEFAULT_REWARD_FUNCTION_NAME }
+            )
+
+            val result = app.rewardGatewayClient.testConnection(
+                config = tempConfig,
+                anonApiKey = effectiveKey,
+                rewardToken = effectiveToken
+            )
+            _isTestingRewardConnection.value = false
+            if (result.isSuccess) {
+                _rewardTestSuccess.value = true
+                _rewardTestMessage.value = result.getOrNull()
+            } else {
+                _rewardTestSuccess.value = false
+                _rewardTestMessage.value = result.exceptionOrNull()?.message
+                    ?: "تعذر الاتصال بدالة reward-sms-gateway"
             }
         }
     }
