@@ -78,6 +78,7 @@ import kotlin.math.roundToInt
 fun SettingsScreen(
     state: GatewayUiState,
     initialApiKey: String,
+    initialGatewayToken: String = "",
     onSelectSim: (Int) -> Unit,
     onRequestPhoneState: () -> Unit,
     onSaveSettings: (
@@ -113,10 +114,13 @@ fun SettingsScreen(
         endDateColumn: String,
         statusColumn: String,
         optOutColumn: String,
-        renewalTemplate: String
+        renewalTemplate: String,
+        edgeFunctionName: String,
+        gatewayToken: String
     ) -> Unit,
     onOpenSqlGuide: () -> Unit,
     onOpenCoordinationSqlGuide: () -> Unit = {},
+    onOpenEdgeFunctionGuide: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var supabaseUrl by remember { mutableStateOf(state.config.supabaseUrl) }
@@ -144,6 +148,9 @@ fun SettingsScreen(
     var subStatusColumn by remember { mutableStateOf(state.config.subStatusColumn) }
     var subOptOutColumn by remember { mutableStateOf(state.config.subOptOutColumn) }
     var renewalTemplate by remember { mutableStateOf(state.config.renewalTemplate) }
+    var edgeFunctionName by remember { mutableStateOf(state.config.edgeFunctionName) }
+    var gatewayToken by remember { mutableStateOf(initialGatewayToken) }
+    var showGatewayToken by remember { mutableStateOf(false) }
     var showSubColumns by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.config.supabaseUrl) {
@@ -287,8 +294,8 @@ fun SettingsScreen(
                                 label = {
                                     Text(
                                         if (state.hasStoredApiKey && apiKey.isBlank())
-                                            "Supabase API Key (محفوظ ومشفّر)"
-                                        else "Supabase API Key"
+                                            "Supabase anon Key (محفوظ ومشفّر)"
+                                        else "Supabase anon Key (ممنوع service_role)"
                                     )
                                 },
                                 leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
@@ -623,11 +630,62 @@ fun SettingsScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
-                                    text = "استعلام قراءة فقط (GET) عبر الجداول الثلاثة الفعلية: profiles و subscriptions و subscription_plans دون تعديل أو حذف بيانات المستخدمين.",
+                                    text = "اتصال آمن عبر Supabase Edge Function: يتم جلب المشتركين من profiles و subscriptions و subscription_plans على الخادم فقط دون منح anon صلاحية قراءة profiles ودون وضع service_role داخل التطبيق.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                             }
+                        }
+
+                        OutlinedButton(
+                            onClick = onOpenEdgeFunctionGuide,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("open_edge_function_guide_button"),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("دليل نشر Edge Function الآمنة")
+                        }
+
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            OutlinedTextField(
+                                value = edgeFunctionName,
+                                onValueChange = { edgeFunctionName = it },
+                                label = { Text("Edge Function Name (get-subscribers)") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("edge_function_name_input")
+                            )
+
+                            OutlinedTextField(
+                                value = gatewayToken,
+                                onValueChange = { gatewayToken = it },
+                                label = {
+                                    Text(
+                                        if (state.hasStoredGatewayToken && gatewayToken.isBlank())
+                                            "SMS_GATEWAY_TOKEN (محفوظ ومشفّر)"
+                                        else "SMS_GATEWAY_TOKEN (رمز الخادم)"
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },
+                                trailingIcon = {
+                                    IconButton(onClick = { showGatewayToken = !showGatewayToken }) {
+                                        Icon(
+                                            imageVector = if (showGatewayToken) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                            contentDescription = "إظهار أو إخفاء رمز البوابة"
+                                        )
+                                    }
+                                },
+                                visualTransformation = if (showGatewayToken) VisualTransformation.None else PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("gateway_function_token_input")
+                            )
                         }
 
                         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
@@ -764,7 +822,9 @@ fun SettingsScreen(
                                     subEndDateColumn,
                                     subStatusColumn,
                                     subOptOutColumn,
-                                    renewalTemplate
+                                    renewalTemplate,
+                                    edgeFunctionName,
+                                    gatewayToken
                                 )
                             },
                             modifier = Modifier

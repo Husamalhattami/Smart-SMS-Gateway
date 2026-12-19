@@ -14,6 +14,7 @@ import com.example.data.local.GatewayConfig
 import com.example.data.local.MessageCounts
 import com.example.data.local.OtpMessageEntity
 import com.example.data.local.OtpStatus
+import com.example.data.local.SupabaseKeySecurity
 import com.example.service.GatewayWatchdogJobService
 import com.example.service.OtpGatewayService
 import com.example.sms.SimSlotInfo
@@ -50,6 +51,7 @@ data class GatewayUiState(
     val config: GatewayConfig = GatewayConfig(),
     val apiKeyMaskedInput: String = "",
     val hasStoredApiKey: Boolean = false,
+    val hasStoredGatewayToken: Boolean = false,
     val counts: MessageCounts = MessageCounts(),
     val messages: List<OtpMessageEntity> = emptyList(),
     val filteredMessages: List<OtpMessageEntity> = emptyList(),
@@ -80,6 +82,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
     private val _sims = MutableStateFlow<List<SimSlotInfo>>(emptyList())
     private val _permissions = MutableStateFlow(PermissionStatusState())
     private val _hasStoredApiKey = MutableStateFlow(secretStorage.hasApiKey())
+    private val _hasStoredGatewayToken = MutableStateFlow(secretStorage.hasGatewayFunctionToken())
     private val _isTestingConnection = MutableStateFlow(false)
     private val _connectionTestMessage = MutableStateFlow<String?>(null)
     private val _connectionTestSuccess = MutableStateFlow<Boolean?>(null)
@@ -145,6 +148,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         GatewayUiState(
             config = config,
             hasStoredApiKey = hasApiKey,
+            hasStoredGatewayToken = _hasStoredGatewayToken.value,
             counts = counts,
             messages = allMessages,
             filteredMessages = filtered,
@@ -195,9 +199,17 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         )
         _sims.value = simCardManager.getActiveSims().sims
         _hasStoredApiKey.value = secretStorage.hasApiKey()
+        _hasStoredGatewayToken.value = secretStorage.hasGatewayFunctionToken()
+    }
+
+    fun refreshSecretFlags() {
+        _hasStoredApiKey.value = secretStorage.hasApiKey()
+        _hasStoredGatewayToken.value = secretStorage.hasGatewayFunctionToken()
     }
 
     fun getStoredApiKey(): String = secretStorage.getSupabaseApiKey()
+
+    fun getStoredGatewayToken(): String = secretStorage.getGatewayFunctionToken()
 
     fun toggleGateway() {
         viewModelScope.launch {
@@ -266,6 +278,10 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         autoStartOnBoot: Boolean
     ) {
         viewModelScope.launch {
+            if (apiKey.isNotBlank() && SupabaseKeySecurity.isServiceRoleKey(apiKey)) {
+                _snackbarEvents.emit(SupabaseKeySecurity.SERVICE_ROLE_FORBIDDEN_MESSAGE)
+                return@launch
+            }
             preferences.updateConnectionSettings(
                 supabaseUrl = supabaseUrl,
                 tableName = tableName,
@@ -282,7 +298,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                 secretStorage.saveSupabaseApiKey(apiKey)
             }
             _hasStoredApiKey.value = secretStorage.hasApiKey()
-            _snackbarEvents.emit("تم حفظ الإعدادات وتشفير مفتاح الاتصال بنجاح")
+            _snackbarEvents.emit("تم حفظ الإعدادات وتشفير مفتاح anon بنجاح")
         }
     }
 

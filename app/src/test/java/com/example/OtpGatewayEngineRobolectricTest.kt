@@ -36,11 +36,19 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowSmsManager
 import java.util.concurrent.atomic.AtomicLong
 
-private class FakeSecretStorage(private var key: String = "test-service-key") : SecretStorage {
+private class FakeSecretStorage(
+    private var key: String = "test-anon-key",
+    private var fnToken: String = "test-gateway-token-123456"
+) : SecretStorage {
     override fun saveSupabaseApiKey(apiKey: String) { key = apiKey }
     override fun getSupabaseApiKey(): String = key
     override fun hasApiKey(): Boolean = key.isNotBlank()
     override fun clearApiKey() { key = "" }
+
+    override fun saveGatewayFunctionToken(token: String) { fnToken = token }
+    override fun getGatewayFunctionToken(): String = fnToken
+    override fun hasGatewayFunctionToken(): Boolean = fnToken.isNotBlank()
+    override fun clearGatewayFunctionToken() { fnToken = "" }
 }
 
 private class FakeSupabaseInterceptor : Interceptor {

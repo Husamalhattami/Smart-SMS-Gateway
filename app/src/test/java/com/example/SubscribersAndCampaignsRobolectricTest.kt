@@ -17,6 +17,7 @@ import com.example.data.local.GatewayConfig
 import com.example.data.local.GatewayPreferences
 import com.example.data.local.OptOutEntity
 import com.example.data.local.SecretStorage
+import com.example.data.local.SupabaseKeySecurity
 import com.example.data.remote.SubscriberInfo
 import com.example.data.remote.SubscriptionStatus
 import com.example.data.remote.SupabaseClient
@@ -57,11 +58,19 @@ import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
-private class TestSecretStorage(private var key: String = "test-service-key") : SecretStorage {
+private class TestSecretStorage(
+    private var key: String = "test-anon-key",
+    private var fnToken: String = "test-gateway-token-123456"
+) : SecretStorage {
     override fun saveSupabaseApiKey(apiKey: String) { key = apiKey }
     override fun getSupabaseApiKey(): String = key
     override fun hasApiKey(): Boolean = key.isNotBlank()
     override fun clearApiKey() { key = "" }
+
+    override fun saveGatewayFunctionToken(token: String) { fnToken = token }
+    override fun getGatewayFunctionToken(): String = fnToken
+    override fun hasGatewayFunctionToken(): Boolean = fnToken.isNotBlank()
+    override fun clearGatewayFunctionToken() { fnToken = "" }
 }
 
 private class ThreeTableMockInterceptor(
@@ -175,12 +184,137 @@ class SubscribersAndCampaignsRobolectricTest {
         assertEquals("subscriptions", defaultCfg.subscriptionsTableName)
         assertEquals("subscription_plans", defaultCfg.plansTableName)
         assertEquals("display_name", defaultCfg.subNameColumn)
+        assertEquals("get-subscribers", defaultCfg.edgeFunctionName)
+        assertTrue(defaultCfg.useEdgeFunctionForSubscribers)
 
         val stored = prefs.configFlow.first()
         assertEquals("profiles", stored.profilesTableName)
         assertEquals("subscriptions", stored.subscriptionsTableName)
         assertEquals("subscription_plans", stored.plansTableName)
         assertEquals("display_name", stored.subNameColumn)
+        assertEquals("get-subscribers", stored.edgeFunctionName)
+        assertTrue(stored.useEdgeFunctionForSubscribers)
+    }
+
+    @Test
+    fun `fetchSubscribers defaults to secure Edge Function POST and never hits rest profiles`() = runTest {
+        var capturedHeaderToken: String? = null
+        var capturedBody = ""
+        val recordedPaths = mutableListOf<String>()
+
+        val edgeInterceptor = Interceptor { chain ->
+            val req = chain.request()
+            recordedPaths.add("${req.method} ${req.url.encodedPath}")
+            capturedHeaderToken = req.header("x-gateway-token")
+            val buf = okio.Buffer()
+            req.body?.writeTo(buf)
+            capturedBody = buf.readUtf8()
+
+            val responseJson = """
+                {
+                  "profiles": [
+                    { "id": "u1", "display_name": "أحمد علي", "phone": "771112233", "phone_verified": true },
+                    { "id": "u2", "display_name": "خالد سالم", "phone": "733445566" }
+                  ],
+                  "subscriptions": [
+                    { "id": "s1", "user_id": "u1", "plan_id": "p1", "status": "active", "starts_at": "2026-01-01T00:00:00Z", "ends_at": "2027-01-01T00:00:00Z" }
+                  ],
+                  "plans": [
+                    { "id": "p1", "name": "الذهبية" }
+                  ],
+                  "remoteOptOuts": ["+967733445566"],
+                  "crossDeviceCoordinatorReady": true
+                }
+            """.trimIndent()
+
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(responseJson.toResponseBody("application/json".toMediaType()))
+                .build()
+        }
+
+        val client = SupabaseClient(OkHttpClient.Builder().addInterceptor(edgeInterceptor).build())
+        val config = GatewayConfig(supabaseUrl = "https://worker-app.supabase.co")
+
+        val res = client.fetchSubscribers(
+            config = config,
+            apiKey = "anon-public-key",
+            gatewayToken = "gw-secret-token-987654321"
+        )
+
+        assertTrue("Expected Edge Function fetch success, got ${res.exceptionOrNull()}", res.isSuccess)
+        assertEquals(listOf("POST /functions/v1/get-subscribers"), recordedPaths)
+        assertTrue(recordedPaths.none { it.contains("/rest/v1/profiles") })
+        assertEquals("gw-secret-token-987654321", capturedHeaderToken)
+        assertTrue(capturedBody.contains("\"action\":\"list\""))
+
+        val fetch = res.getOrThrow()
+        assertEquals(2, fetch.subscribers.size)
+        assertTrue(fetch.crossDeviceCoordinatorReady)
+        val u1 = fetch.subscribers.first { it.id == "u1" }
+        assertEquals("أحمد علي", u1.name)
+        assertEquals("الذهبية", u1.planName)
+        assertTrue(u1.canReceiveSms)
+        val u2 = fetch.subscribers.first { it.id == "u2" }
+        assertTrue(u2.remoteOptOut)
+        assertFalse(u2.canReceiveSms)
+    }
+
+    @Test
+    fun `service_role key is strictly detected and rejected inside Android app`() = runTest {
+        val header = java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("""{"alg":"HS256","typ":"JWT"}""".toByteArray())
+        val serviceRolePayload = java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("""{"iss":"supabase","role":"service_role"}""".toByteArray())
+        val anonPayload = java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("""{"iss":"supabase","role":"anon"}""".toByteArray())
+
+        val mockServiceJwt = "$header.$serviceRolePayload.sig"
+        val mockAnonJwt = "$header.$anonPayload.sig"
+
+        assertTrue(SupabaseKeySecurity.isServiceRoleKey(mockServiceJwt))
+        assertTrue(SupabaseKeySecurity.isServiceRoleKey("sb_secret_abc123"))
+        assertFalse(SupabaseKeySecurity.isServiceRoleKey(mockAnonJwt))
+
+        val client = SupabaseClient()
+        val cfg = GatewayConfig(supabaseUrl = "https://worker-app.supabase.co")
+
+        val subRes = client.fetchSubscribers(cfg, mockServiceJwt, "gw-token-1234567890")
+        assertTrue(subRes.isFailure)
+        assertTrue(subRes.exceptionOrNull()?.message.orEmpty().contains("service_role"))
+
+        val tokenRes = client.fetchSubscribers(cfg, mockAnonJwt, mockServiceJwt)
+        assertTrue(tokenRes.isFailure)
+        assertTrue(tokenRes.exceptionOrNull()?.message.orEmpty().contains("service_role"))
+
+        val otpRes = client.fetchPendingRequests(cfg, mockServiceJwt)
+        assertTrue(otpRes.isFailure)
+        assertTrue(otpRes.exceptionOrNull()?.message.orEmpty().contains("service_role"))
+    }
+
+    @Test
+    fun `error mapping distinguishes 401 permission denied 42501 and Edge Function errors`() {
+        val client = SupabaseClient()
+        val permErr = client.mapHttpError(
+            401,
+            """{"code":"42501","message":"permission denied for table profiles","hint":"GRANT SELECT ON public.profiles TO anon;"}""",
+            "profiles"
+        )
+        assertTrue("Expected 42501 in '$permErr'", permErr.contains("42501"))
+        assertTrue("Expected Edge Function guidance in '$permErr'", permErr.contains("Edge Function"))
+        assertFalse("Should NOT claim invalid API key for 42501", permErr.contains("مفتاح API غير صحيح"))
+
+        val notDeployed = client.mapEdgeFunctionError(404, """{"code":"NOT_FOUND"}""", "get-subscribers")
+        assertTrue(notDeployed.contains("404") && notDeployed.contains("get-subscribers"))
+
+        val badToken = client.mapEdgeFunctionError(401, """{"code":"INVALID_GATEWAY_TOKEN"}""", "get-subscribers")
+        assertTrue(badToken.contains("SMS_GATEWAY_TOKEN") && badToken.contains("401"))
+
+        val missingSecret = client.mapEdgeFunctionError(500, """{"code":"GATEWAY_TOKEN_NOT_CONFIGURED"}""", "get-subscribers")
+        assertTrue(missingSecret.contains("SMS_GATEWAY_TOKEN") && missingSecret.contains("500"))
     }
 
     @Test
@@ -231,9 +365,12 @@ class SubscribersAndCampaignsRobolectricTest {
         )
 
         val client = SupabaseClient(OkHttpClient.Builder().addInterceptor(mockInterceptor).build())
-        val config = GatewayConfig(supabaseUrl = "https://worker-app.supabase.co")
+        val config = GatewayConfig(
+            supabaseUrl = "https://worker-app.supabase.co",
+            useEdgeFunctionForSubscribers = false
+        )
 
-        val result = client.fetchSubscribers(config, "secret-key", nowMillis = now)
+        val result = client.fetchSubscribers(config, "anon-key", nowMillis = now)
         assertTrue("Expected success, got ${result.exceptionOrNull()}", result.isSuccess)
         val fetch = result.getOrThrow()
 
@@ -314,7 +451,10 @@ class SubscribersAndCampaignsRobolectricTest {
             )
             val client = SupabaseClient(OkHttpClient.Builder().addInterceptor(errInterceptor).build())
             val res = client.fetchSubscribers(
-                GatewayConfig(supabaseUrl = "https://worker-app.supabase.co"),
+                GatewayConfig(
+                    supabaseUrl = "https://worker-app.supabase.co",
+                    useEdgeFunctionForSubscribers = false
+                ),
                 "key"
             )
             assertTrue(res.isFailure)
@@ -371,6 +511,21 @@ class SubscribersAndCampaignsRobolectricTest {
             maxRetries = 3,
             smsTemplate = "رمز التحقق: {code}",
             autoStartOnBoot = true
+        )
+        prefs.updateSubscribersSettings(
+            profilesTableName = "profiles",
+            subscriptionsTableName = "subscriptions",
+            plansTableName = "subscription_plans",
+            nameColumn = "display_name",
+            phoneColumn = "phone",
+            planColumn = "name",
+            startDateColumn = "starts_at",
+            endDateColumn = "ends_at",
+            statusColumn = "status",
+            optOutColumn = "marketing_opt_out",
+            renewalTemplate = GatewayConfig.DEFAULT_RENEWAL_TEMPLATE,
+            edgeFunctionName = "get-subscribers",
+            useEdgeFunctionForSubscribers = false
         )
 
         val subscribers = listOf(

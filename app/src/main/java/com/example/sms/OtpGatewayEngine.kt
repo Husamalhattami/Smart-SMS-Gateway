@@ -155,6 +155,7 @@ class OtpGatewayEngine(
         val now = clock()
         val config = preferences.configFlow.first()
         val apiKey = secretStorage.getSupabaseApiKey()
+        val gatewayToken = secretStorage.getGatewayFunctionToken()
         val deviceId = preferences.getOrCreateDeviceId()
         val campaignId = customCampaignKey?.trim()?.takeIf { it.isNotBlank() }
             ?.replace(Regex("[^a-zA-Z0-9_-]"), "-")
@@ -163,7 +164,7 @@ class OtpGatewayEngine(
 
         val localOptOuts = optOutDao?.getAllOptedOutPhones()?.toSet().orEmpty()
         val remoteOptOutsPair = if (config.supabaseUrl.isNotBlank() && apiKey.isNotBlank()) {
-            supabaseClient.fetchRemoteOptOuts(config, apiKey)
+            supabaseClient.fetchRemoteOptOuts(config, apiKey, gatewayToken)
         } else {
             false to emptySet()
         }
@@ -225,7 +226,8 @@ class OtpGatewayEngine(
                         campaignId = campaignId,
                         phoneNormalized = normalizedPhone,
                         subscriberId = sub.id,
-                        gatewayId = deviceId
+                        gatewayId = deviceId,
+                        gatewayToken = gatewayToken
                     )
                 ) {
                     RemoteDispatchClaimResult.Claimed -> {
@@ -343,9 +345,10 @@ class OtpGatewayEngine(
 
         val config = preferences.configFlow.first()
         val apiKey = secretStorage.getSupabaseApiKey()
+        val gatewayToken = secretStorage.getGatewayFunctionToken()
         val localOptOuts = optOutDao?.getAllOptedOutPhones()?.toSet().orEmpty()
         val remoteOptOuts = if (config.supabaseUrl.isNotBlank() && apiKey.isNotBlank()) {
-            supabaseClient.fetchRemoteOptOuts(config, apiKey).second
+            supabaseClient.fetchRemoteOptOuts(config, apiKey, gatewayToken).second
         } else {
             emptySet()
         }
@@ -587,7 +590,8 @@ class OtpGatewayEngine(
                     apiKey = apiKey,
                     dispatchKey = "${entity.campaignId}:${entity.phoneNormalized}",
                     status = remoteStatus,
-                    errorMessage = updated?.lastError
+                    errorMessage = updated?.lastError,
+                    gatewayToken = secretStorage.getGatewayFunctionToken()
                 )
             }
         }

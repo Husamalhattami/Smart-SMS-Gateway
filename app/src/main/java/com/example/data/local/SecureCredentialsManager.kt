@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -17,6 +18,40 @@ interface SecretStorage {
     fun getSupabaseApiKey(): String
     fun hasApiKey(): Boolean
     fun clearApiKey()
+
+    fun saveGatewayFunctionToken(token: String)
+    fun getGatewayFunctionToken(): String
+    fun hasGatewayFunctionToken(): Boolean
+    fun clearGatewayFunctionToken()
+}
+
+object SupabaseKeySecurity {
+    /**
+     * Detects Supabase `service_role` keys so the Android app refuses to store or send them.
+     * Supports both legacy JWT keys (checking payload `role == "service_role"`) and new `sb_secret_` keys.
+     */
+    fun isServiceRoleKey(rawKey: String): Boolean {
+        val key = rawKey.trim()
+        if (key.isEmpty()) return false
+        if (key.startsWith("sb_secret_", ignoreCase = true)) return true
+
+        val parts = key.split('.')
+        if (parts.size != 3) return false
+        return try {
+            val payloadBytes = Base64.decode(
+                parts[1],
+                Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+            )
+            val payloadStr = String(payloadBytes, StandardCharsets.UTF_8)
+            val json = JSONObject(payloadStr)
+            json.optString("role", "").equals("service_role", ignoreCase = true)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    const val SERVICE_ROLE_FORBIDDEN_MESSAGE =
+        "لأسباب أمنية لا يُسمح بوضع مفتاح service_role داخل تطبيق Android. استخدم مفتاح anon العام هنا، وضع service_role داخل خادم Supabase Edge Function فقط."
 }
 
 class AndroidKeystoreSecretStorage(context: Context) : SecretStorage {
@@ -25,9 +60,35 @@ class AndroidKeystoreSecretStorage(context: Context) : SecretStorage {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     override fun saveSupabaseApiKey(apiKey: String) {
-        val trimmed = apiKey.trim()
+        saveEncryptedValue(apiKey, KEY_CIPHERTEXT, KEY_IV)
+    }
+
+    override fun getSupabaseApiKey(): String = getDecryptedValue(KEY_CIPHERTEXT, KEY_IV)
+
+    override fun hasApiKey(): Boolean = !prefs.getString(KEY_CIPHERTEXT, null).isNullOrEmpty()
+
+    override fun clearApiKey() {
+        prefs.edit().remove(KEY_CIPHERTEXT).remove(KEY_IV).apply()
+    }
+
+    override fun saveGatewayFunctionToken(token: String) {
+        saveEncryptedValue(token, FN_TOKEN_CIPHERTEXT, FN_TOKEN_IV)
+    }
+
+    override fun getGatewayFunctionToken(): String =
+        getDecryptedValue(FN_TOKEN_CIPHERTEXT, FN_TOKEN_IV)
+
+    override fun hasGatewayFunctionToken(): Boolean =
+        !prefs.getString(FN_TOKEN_CIPHERTEXT, null).isNullOrEmpty()
+
+    override fun clearGatewayFunctionToken() {
+        prefs.edit().remove(FN_TOKEN_CIPHERTEXT).remove(FN_TOKEN_IV).apply()
+    }
+
+    private fun saveEncryptedValue(rawValue: String, cipherKey: String, ivKey: String) {
+        val trimmed = rawValue.trim()
         if (trimmed.isEmpty()) {
-            clearApiKey()
+            prefs.edit().remove(cipherKey).remove(ivKey).apply()
             return
         }
         val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -36,14 +97,14 @@ class AndroidKeystoreSecretStorage(context: Context) : SecretStorage {
         val encrypted = cipher.doFinal(trimmed.toByteArray(StandardCharsets.UTF_8))
 
         prefs.edit()
-            .putString(KEY_CIPHERTEXT, Base64.encodeToString(encrypted, Base64.NO_WRAP))
-            .putString(KEY_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
+            .putString(cipherKey, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+            .putString(ivKey, Base64.encodeToString(iv, Base64.NO_WRAP))
             .apply()
     }
 
-    override fun getSupabaseApiKey(): String {
-        val ciphertextB64 = prefs.getString(KEY_CIPHERTEXT, null) ?: return ""
-        val ivB64 = prefs.getString(KEY_IV, null) ?: return ""
+    private fun getDecryptedValue(cipherKey: String, ivKey: String): String {
+        val ciphertextB64 = prefs.getString(cipherKey, null) ?: return ""
+        val ivB64 = prefs.getString(ivKey, null) ?: return ""
         return try {
             val ciphertext = Base64.decode(ciphertextB64, Base64.NO_WRAP)
             val iv = Base64.decode(ivB64, Base64.NO_WRAP)
@@ -57,12 +118,6 @@ class AndroidKeystoreSecretStorage(context: Context) : SecretStorage {
         } catch (_: Exception) {
             ""
         }
-    }
-
-    override fun hasApiKey(): Boolean = !prefs.getString(KEY_CIPHERTEXT, null).isNullOrEmpty()
-
-    override fun clearApiKey() {
-        prefs.edit().remove(KEY_CIPHERTEXT).remove(KEY_IV).apply()
     }
 
     private fun getOrCreateSecretKey(): SecretKey {
@@ -94,5 +149,7 @@ class AndroidKeystoreSecretStorage(context: Context) : SecretStorage {
         private const val PREFS_NAME = "otp_gateway_secure_prefs"
         private const val KEY_CIPHERTEXT = "supabase_api_key_enc"
         private const val KEY_IV = "supabase_api_key_iv"
+        private const val FN_TOKEN_CIPHERTEXT = "gateway_fn_token_enc"
+        private const val FN_TOKEN_IV = "gateway_fn_token_iv"
     }
 }

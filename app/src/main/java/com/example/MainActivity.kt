@@ -70,6 +70,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.GatewayViewModel
 import com.example.ui.SubscribersViewModel
 import com.example.ui.components.CoordinationSqlGuideDialog
+import com.example.ui.components.EdgeFunctionGuideDialog
 import com.example.ui.components.RealTestSmsDialog
 import com.example.ui.components.SupabaseSqlGuideDialog
 import com.example.ui.screens.CampaignsScreen
@@ -122,6 +123,7 @@ fun OtpGatewayRootScreen(
     var showTestSmsDialog by remember { mutableStateOf(false) }
     var showSqlGuideDialog by remember { mutableStateOf(false) }
     var showCoordSqlGuideDialog by remember { mutableStateOf(false) }
+    var showEdgeFunctionGuideDialog by remember { mutableStateOf(false) }
     var preselectedCampaignIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     BackHandler(enabled = currentTab != AppTab.DASHBOARD) {
@@ -332,6 +334,7 @@ fun OtpGatewayRootScreen(
                         AppTab.SETTINGS -> SettingsScreen(
                             state = state,
                             initialApiKey = remember { viewModel.getStoredApiKey() },
+                            initialGatewayToken = remember { viewModel.getStoredGatewayToken() },
                             onSelectSim = viewModel::selectSim,
                             onRequestPhoneState = { phoneStateLauncher.launch(Manifest.permission.READ_PHONE_STATE) },
                             onSaveSettings = { url, key, table, phoneCol, codeCol, msgCol, statusCol, poll, retries, tpl, boot ->
@@ -339,9 +342,15 @@ fun OtpGatewayRootScreen(
                                 subscribersViewModel.refreshSubscribers(silentIfUnconfigured = true)
                             },
                             onTestConnection = viewModel::testConnection,
-                            onSaveSubscriberSettings = subscribersViewModel::saveSubscriberSettings,
+                            onSaveSubscriberSettings = { profiles, subs, plans, nameCol, phoneCol, planCol, startCol, endCol, statusCol, optOutCol, renewalTpl, fnName, gwToken ->
+                                subscribersViewModel.saveSubscriberSettings(
+                                    profiles, subs, plans, nameCol, phoneCol, planCol, startCol, endCol, statusCol, optOutCol, renewalTpl, fnName, gwToken
+                                )
+                                viewModel.refreshSecretFlags()
+                            },
                             onOpenSqlGuide = { showSqlGuideDialog = true },
-                            onOpenCoordinationSqlGuide = { showCoordSqlGuideDialog = true }
+                            onOpenCoordinationSqlGuide = { showCoordSqlGuideDialog = true },
+                            onOpenEdgeFunctionGuide = { showEdgeFunctionGuideDialog = true }
                         )
                     }
                 }
@@ -371,5 +380,9 @@ fun OtpGatewayRootScreen(
 
     if (showCoordSqlGuideDialog) {
         CoordinationSqlGuideDialog(onDismiss = { showCoordSqlGuideDialog = false })
+    }
+
+    if (showEdgeFunctionGuideDialog) {
+        EdgeFunctionGuideDialog(onDismiss = { showEdgeFunctionGuideDialog = false })
     }
 }

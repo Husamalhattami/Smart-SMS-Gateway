@@ -168,6 +168,9 @@ fun SubscribersScreen(
 
                     // Error / Setup Banner if Supabase fetch failed or unconfigured
                     if (state.subscribersError != null) {
+                        val parts = state.subscribersError.split("\nالتفاصيل: ", limit = 2)
+                        val summaryText = parts[0]
+                        val detailText = parts.getOrNull(1)
                         Surface(
                             color = CrimsonError.copy(alpha = 0.09f),
                             shape = RoundedCornerShape(16.dp),
@@ -183,14 +186,40 @@ fun SubscribersScreen(
                                 Row(
                                     modifier = Modifier.weight(1f),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalAlignment = Alignment.Top
                                 ) {
-                                    Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = CrimsonError)
-                                    Text(
-                                        text = state.subscribersError,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = CrimsonError
+                                    Icon(
+                                        Icons.Default.ErrorOutline,
+                                        contentDescription = null,
+                                        tint = CrimsonError,
+                                        modifier = Modifier.padding(top = 2.dp)
                                     )
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = summaryText,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = CrimsonError
+                                        )
+                                        if (!detailText.isNullOrBlank()) {
+                                            Surface(
+                                                color = CrimsonError.copy(alpha = 0.08f),
+                                                shape = RoundedCornerShape(8.dp)
+                                            ) {
+                                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                                    Text(
+                                                        text = detailText,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                                                        style = MaterialTheme.typography.labelSmall.copy(
+                                                            fontFamily = JetBrainsMonoFamily
+                                                        ),
+                                                        color = CrimsonError
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 TextButton(
                                     onClick = onOpenSettings,
@@ -200,7 +229,11 @@ fun SubscribersScreen(
                                 }
                             }
                         }
-                    } else if (state.config.supabaseUrl.isBlank() || !state.hasStoredApiKey) {
+                    } else if (
+                        state.config.supabaseUrl.isBlank() ||
+                        !state.hasStoredApiKey ||
+                        (state.config.useEdgeFunctionForSubscribers && !state.hasStoredGatewayToken)
+                    ) {
                         Surface(
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
                             shape = RoundedCornerShape(16.dp),
@@ -214,7 +247,11 @@ fun SubscribersScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "اربط قاعدة بيانات Supabase أولاً لجلب المشتركين الحقيقيين.",
+                                    text = if (state.config.supabaseUrl.isBlank() || !state.hasStoredApiKey) {
+                                        "اربط قاعدة بيانات Supabase أولاً لجلب المشتركين الحقيقيين."
+                                    } else {
+                                        "أدخل رمز بوابة المشتركين (SMS_GATEWAY_TOKEN) في الإعدادات لتفعيل الجلب الآمن عبر Edge Function."
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     modifier = Modifier.weight(1f)
                                 )
@@ -222,7 +259,7 @@ fun SubscribersScreen(
                                     onClick = onOpenSettings,
                                     modifier = Modifier.height(48.dp)
                                 ) {
-                                    Text("الربط الآن")
+                                    Text("الإعدادات")
                                 }
                             }
                         }

@@ -1,6 +1,7 @@
 package com.example.data.remote
 
 import com.example.data.local.GatewayConfig
+import com.example.data.local.SupabaseKeySecurity
 import com.squareup.moshi.JsonAdapter
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
@@ -55,6 +56,7 @@ class SupabaseClient(
     private val mapAdapter: JsonAdapter<Map<String, Any?>> = moshi.adapter(mapType)
 
     private val identifierRegex = Regex("^[a-zA-Z_][a-zA-Z0-9_]*$")
+    private val edgeFunctionRegex = Regex("^[a-zA-Z0-9][a-zA-Z0-9_-]*$")
 
     fun validateUrlAndIdentifier(config: GatewayConfig): String? {
         val baseErr = validateBaseUrlOnly(config.supabaseUrl)
@@ -72,6 +74,9 @@ class SupabaseClient(
         val baseErr = validateBaseUrlOnly(config.supabaseUrl)
         if (baseErr != null) return baseErr
 
+        if (config.useEdgeFunctionForSubscribers && !edgeFunctionRegex.matches(config.edgeFunctionName.trim())) {
+            return "اسم دالة Edge Function غير صالح (مثال: get-subscribers)"
+        }
         if (!identifierRegex.matches(config.profilesTableName)) return "اسم جدول الملفات الشخصية (profiles) غير صالح"
         if (!identifierRegex.matches(config.subscriptionsTableName)) return "اسم جدول الاشتراكات (subscriptions) غير صالح"
         if (!identifierRegex.matches(config.plansTableName)) return "اسم جدول الباقات (subscription_plans) غير صالح"
@@ -121,6 +126,9 @@ class SupabaseClient(
             if (apiKey.isBlank()) {
                 return@withContext Result.failure(IllegalArgumentException("يرجى إدخال مفتاح Supabase API"))
             }
+            if (SupabaseKeySecurity.isServiceRoleKey(apiKey)) {
+                return@withContext Result.failure(IllegalArgumentException(SupabaseKeySecurity.SERVICE_ROLE_FORBIDDEN_MESSAGE))
+            }
 
             val baseUrl = config.supabaseUrl.trim().trimEnd('/').toHttpUrlOrNull()
                 ?: return@withContext Result.failure(IllegalArgumentException("رابط Supabase غير صالح"))
@@ -162,6 +170,9 @@ class SupabaseClient(
         }
         if (apiKey.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("مفتاح Supabase غير مضبوط"))
+        }
+        if (SupabaseKeySecurity.isServiceRoleKey(apiKey)) {
+            return@withContext Result.failure(IllegalArgumentException(SupabaseKeySecurity.SERVICE_ROLE_FORBIDDEN_MESSAGE))
         }
 
         val baseUrl = config.supabaseUrl.trim().trimEnd('/').toHttpUrlOrNull()
@@ -322,18 +333,15 @@ class SupabaseClient(
     }
 
     /**
-     * Read-only GET across the three actual tables of «حساب العامل الذكي»:
-     * 1. `profiles` (`id`, `display_name`, phone)
-     * 2. `subscriptions` (`user_id` -> `profiles.id`, `plan_id` -> `subscription_plans.id`, status, dates)
-     * 3. `subscription_plans` (`id`, name/title)
-     *
-     * Also checks optional cross-device coordination tables (`sms_opt_outs`, `sms_campaign_dispatches`)
-     * via read-only GET without failing if they have not been created yet.
-     * Never modifies or deletes user records in the 3 core tables.
+     * Fetches authorized subscriber data from `profiles`, `subscriptions`, and `subscription_plans`.
+     * By default (`config.useEdgeFunctionForSubscribers == true`), calls the secure server-side
+     * Supabase Edge Function (`/functions/v1/<edgeFunctionName>`) authenticated with `x-gateway-token`,
+     * so `anon` is NEVER granted access to `profiles` and `service_role` is NEVER embedded in Android.
      */
     suspend fun fetchSubscribers(
         config: GatewayConfig,
         apiKey: String,
+        gatewayToken: String = "",
         pageSize: Int = 1000,
         nowMillis: Long = System.currentTimeMillis()
     ): Result<SubscriberFetchResult> = withContext(Dispatchers.IO) {
@@ -341,7 +349,19 @@ class SupabaseClient(
             return@withContext Result.failure(IllegalArgumentException(it))
         }
         if (apiKey.isBlank()) {
-            return@withContext Result.failure(IllegalArgumentException("يرجى إدخال مفتاح Supabase API أولاً"))
+            return@withContext Result.failure(IllegalArgumentException("يرجى إدخال مفتاح Supabase anon العام أولاً"))
+        }
+        if (SupabaseKeySecurity.isServiceRoleKey(apiKey)) {
+            return@withContext Result.failure(IllegalArgumentException(SupabaseKeySecurity.SERVICE_ROLE_FORBIDDEN_MESSAGE))
+        }
+
+        if (config.useEdgeFunctionForSubscribers) {
+            return@withContext fetchSubscribersViaEdgeFunction(
+                config = config,
+                anonApiKey = apiKey,
+                gatewayToken = gatewayToken,
+                nowMillis = nowMillis
+            )
         }
 
         val profilesRes = fetchAllRowsReadOnly(config, apiKey, config.profilesTableName, pageSize)
@@ -392,6 +412,121 @@ class SupabaseClient(
                 crossDeviceCoordinatorReady = coordinatorReady
             )
         )
+    }
+
+    private fun fetchSubscribersViaEdgeFunction(
+        config: GatewayConfig,
+        anonApiKey: String,
+        gatewayToken: String,
+        nowMillis: Long
+    ): Result<SubscriberFetchResult> {
+        val cleanToken = gatewayToken.trim()
+        if (cleanToken.isBlank()) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "يرجى إدخال رمز بوابة المشتركين (SMS_GATEWAY_TOKEN) في قسم ربط المشتركين بالإعدادات. " +
+                        "لا يُسمح بقراءة جدول profiles مباشرة باستخدام مفتاح anon."
+                )
+            )
+        }
+        if (SupabaseKeySecurity.isServiceRoleKey(cleanToken)) {
+            return Result.failure(IllegalArgumentException(SupabaseKeySecurity.SERVICE_ROLE_FORBIDDEN_MESSAGE))
+        }
+
+        val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
+        val payload = mapOf(
+            "action" to "list",
+            "profilesTable" to config.profilesTableName,
+            "subscriptionsTable" to config.subscriptionsTableName,
+            "plansTable" to config.plansTableName,
+            "nameCol" to config.subNameColumn,
+            "phoneCol" to config.subPhoneColumn,
+            "optOutCol" to config.subOptOutColumn
+        )
+
+        return callEdgeFunction(config, anonApiKey, cleanToken, fnName, payload).mapCatching { json ->
+            @Suppress("UNCHECKED_CAST")
+            val profiles = (json["profiles"] as? List<*>)
+                ?.mapNotNull { it as? Map<String, Any?> }
+                .orEmpty()
+            @Suppress("UNCHECKED_CAST")
+            val subscriptions = (json["subscriptions"] as? List<*>)
+                ?.mapNotNull { it as? Map<String, Any?> }
+                .orEmpty()
+            @Suppress("UNCHECKED_CAST")
+            val plans = (json["plans"] as? List<*>)
+                ?.mapNotNull { it as? Map<String, Any?> }
+                .orEmpty()
+            val remoteOptOuts = (json["remoteOptOuts"] as? List<*>)
+                ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                ?.toSet()
+                .orEmpty()
+            val coordinatorReady = json["crossDeviceCoordinatorReady"] as? Boolean ?: false
+
+            val merged = SubscriptionDateParser.mergeTables(
+                profiles = profiles,
+                subscriptions = subscriptions,
+                plans = plans,
+                remoteOptOutPhones = remoteOptOuts,
+                nameCol = config.subNameColumn,
+                phoneCol = config.subPhoneColumn,
+                planNameCol = config.subPlanColumn,
+                startCol = config.subStartDateColumn,
+                endCol = config.subEndDateColumn,
+                statusCol = config.subStatusColumn,
+                optOutCol = config.subOptOutColumn,
+                nowMillis = nowMillis
+            )
+
+            SubscriberFetchResult(
+                subscribers = merged,
+                profilesCount = profiles.size,
+                subscriptionsCount = subscriptions.size,
+                plansCount = plans.size,
+                remoteOptOuts = remoteOptOuts,
+                crossDeviceCoordinatorReady = coordinatorReady
+            )
+        }
+    }
+
+    private fun callEdgeFunction(
+        config: GatewayConfig,
+        anonApiKey: String,
+        gatewayToken: String,
+        fnName: String,
+        payload: Map<String, Any?>
+    ): Result<Map<String, Any?>> {
+        val baseUrl = config.supabaseUrl.trim().trimEnd('/').toHttpUrlOrNull()
+            ?: return Result.failure(IllegalArgumentException("رابط Supabase غير صالح"))
+
+        val url = baseUrl.newBuilder()
+            .addPathSegment("functions")
+            .addPathSegment("v1")
+            .addPathSegment(fnName)
+            .build()
+
+        val body = mapAdapter.toJson(payload)
+            .toRequestBody("application/json; charset=utf-8".toMediaType())
+
+        val request = Request.Builder()
+            .url(url)
+            .post(body)
+            .header("apikey", anonApiKey)
+            .header("Authorization", "Bearer $anonApiKey")
+            .header("x-gateway-token", gatewayToken)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .build()
+
+        return runCatching {
+            okHttpClient.newCall(request).execute().use { response ->
+                val respStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IllegalStateException(mapEdgeFunctionError(response.code, respStr, fnName))
+                }
+                mapAdapter.fromJson(respStr) ?: emptyMap()
+            }
+        }.recoverCatching { throw mapNetworkException(it) }
     }
 
     private fun fetchAllRowsReadOnly(
@@ -449,9 +584,38 @@ class SupabaseClient(
      */
     suspend fun fetchRemoteOptOuts(
         config: GatewayConfig,
-        apiKey: String
+        apiKey: String,
+        gatewayToken: String = ""
     ): Pair<Boolean, Set<String>> = withContext(Dispatchers.IO) {
-        if (config.supabaseUrl.isBlank() || apiKey.isBlank()) return@withContext false to emptySet()
+        if (config.supabaseUrl.isBlank() || apiKey.isBlank() || SupabaseKeySecurity.isServiceRoleKey(apiKey)) {
+            return@withContext false to emptySet()
+        }
+        if (config.useEdgeFunctionForSubscribers) {
+            val cleanToken = gatewayToken.trim()
+            if (cleanToken.isBlank() || SupabaseKeySecurity.isServiceRoleKey(cleanToken)) {
+                return@withContext false to emptySet()
+            }
+            val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
+            val res = callEdgeFunction(
+                config = config,
+                anonApiKey = apiKey,
+                gatewayToken = cleanToken,
+                fnName = fnName,
+                payload = mapOf(
+                    "action" to "list",
+                    "profilesTable" to config.profilesTableName,
+                    "subscriptionsTable" to config.subscriptionsTableName,
+                    "plansTable" to config.plansTableName
+                )
+            )
+            val json = res.getOrNull() ?: return@withContext false to emptySet()
+            val phones = (json["remoteOptOuts"] as? List<*>)
+                ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                ?.toSet()
+                .orEmpty()
+            val ready = json["crossDeviceCoordinatorReady"] as? Boolean ?: phones.isNotEmpty()
+            return@withContext ready to phones
+        }
         fetchOptionalRemoteOptOuts(config, apiKey)
     }
 
@@ -529,12 +693,31 @@ class SupabaseClient(
         phoneNormalized: String,
         subscriberName: String,
         reason: String?,
-        optedOut: Boolean
+        optedOut: Boolean,
+        gatewayToken: String = ""
     ): Result<Boolean> = withContext(Dispatchers.IO) {
         validateBaseUrlOnly(config.supabaseUrl)?.let {
             return@withContext Result.failure(IllegalArgumentException(it))
         }
-        if (apiKey.isBlank()) return@withContext Result.success(false)
+        if (apiKey.isBlank() || SupabaseKeySecurity.isServiceRoleKey(apiKey)) {
+            return@withContext Result.success(false)
+        }
+        if (config.useEdgeFunctionForSubscribers) {
+            val cleanToken = gatewayToken.trim()
+            if (cleanToken.isBlank() || SupabaseKeySecurity.isServiceRoleKey(cleanToken)) {
+                return@withContext Result.success(false)
+            }
+            val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
+            val payload = mapOf(
+                "action" to "sync_opt_out",
+                "phoneNormalized" to phoneNormalized,
+                "subscriberName" to subscriberName,
+                "reason" to (reason ?: "طلب المشترك عدم استقبال الرسائل التسويقية"),
+                "optedOut" to optedOut
+            )
+            return@withContext callEdgeFunction(config, apiKey, cleanToken, fnName, payload)
+                .map { json -> json["synced"] as? Boolean ?: false }
+        }
         val baseUrl = config.supabaseUrl.trim().trimEnd('/').toHttpUrlOrNull()
             ?: return@withContext Result.failure(IllegalArgumentException("رابط Supabase غير صالح"))
 
@@ -613,10 +796,42 @@ class SupabaseClient(
         campaignId: String,
         phoneNormalized: String,
         subscriberId: String,
-        gatewayId: String
+        gatewayId: String,
+        gatewayToken: String = ""
     ): RemoteDispatchClaimResult = withContext(Dispatchers.IO) {
-        if (config.supabaseUrl.isBlank() || apiKey.isBlank()) {
+        if (config.supabaseUrl.isBlank() || apiKey.isBlank() || SupabaseKeySecurity.isServiceRoleKey(apiKey)) {
             return@withContext RemoteDispatchClaimResult.TableNotConfigured
+        }
+        if (config.useEdgeFunctionForSubscribers) {
+            val cleanToken = gatewayToken.trim()
+            if (cleanToken.isBlank() || SupabaseKeySecurity.isServiceRoleKey(cleanToken)) {
+                return@withContext RemoteDispatchClaimResult.TableNotConfigured
+            }
+            val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
+            val res = callEdgeFunction(
+                config = config,
+                anonApiKey = apiKey,
+                gatewayToken = cleanToken,
+                fnName = fnName,
+                payload = mapOf(
+                    "action" to "claim_dispatch",
+                    "dispatchKey" to dispatchKey,
+                    "campaignId" to campaignId,
+                    "phoneNormalized" to phoneNormalized,
+                    "subscriberId" to subscriberId,
+                    "gatewayId" to gatewayId
+                )
+            )
+            if (res.isFailure) {
+                return@withContext RemoteDispatchClaimResult.Error(
+                    res.exceptionOrNull()?.message ?: "تعذر التحقق من منع التكرار عبر الخادم"
+                )
+            }
+            return@withContext when (res.getOrThrow()["result"]?.toString()) {
+                "claimed" -> RemoteDispatchClaimResult.Claimed
+                "already_claimed" -> RemoteDispatchClaimResult.AlreadyClaimed
+                else -> RemoteDispatchClaimResult.TableNotConfigured
+            }
         }
         val baseUrl = config.supabaseUrl.trim().trimEnd('/').toHttpUrlOrNull()
             ?: return@withContext RemoteDispatchClaimResult.Error("رابط Supabase غير صالح")
@@ -676,9 +891,32 @@ class SupabaseClient(
         apiKey: String,
         dispatchKey: String,
         status: String,
-        errorMessage: String?
+        errorMessage: String?,
+        gatewayToken: String = ""
     ) = withContext(Dispatchers.IO) {
-        if (config.supabaseUrl.isBlank() || apiKey.isBlank()) return@withContext
+        if (config.supabaseUrl.isBlank() || apiKey.isBlank() || SupabaseKeySecurity.isServiceRoleKey(apiKey)) {
+            return@withContext
+        }
+        if (config.useEdgeFunctionForSubscribers) {
+            val cleanToken = gatewayToken.trim()
+            if (cleanToken.isBlank() || SupabaseKeySecurity.isServiceRoleKey(cleanToken)) {
+                return@withContext
+            }
+            val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
+            callEdgeFunction(
+                config = config,
+                anonApiKey = apiKey,
+                gatewayToken = cleanToken,
+                fnName = fnName,
+                payload = buildMap {
+                    put("action", "update_dispatch_status")
+                    put("dispatchKey", dispatchKey)
+                    put("status", status)
+                    if (errorMessage != null) put("errorMessage", errorMessage.take(200))
+                }
+            )
+            return@withContext
+        }
         val baseUrl = config.supabaseUrl.trim().trimEnd('/').toHttpUrlOrNull() ?: return@withContext
 
         val url = baseUrl.newBuilder()
@@ -731,17 +969,63 @@ class SupabaseClient(
         }.joinToString(" — ").take(180)
     }
 
+    fun mapEdgeFunctionError(code: Int, body: String, functionName: String): String {
+        val parsed = runCatching { mapAdapter.fromJson(body) }.getOrNull()
+        val errCode = parsed?.get("code")?.toString()?.trim().orEmpty()
+        val errMsg = parsed?.get("message")?.toString()?.trim().orEmpty()
+        val details = parsed?.get("details")?.toString()?.trim().orEmpty()
+        val detailLine = listOfNotNull(
+            errCode.takeIf { it.isNotBlank() },
+            errMsg.takeIf { it.isNotBlank() },
+            details.takeIf { it.isNotBlank() }
+        ).joinToString(" — ").take(200)
+        val suffix = if (detailLine.isNotBlank()) "\nالتفاصيل: $detailLine" else ""
+
+        return when {
+            code == 404 ->
+                "دالة Edge Function «$functionName» غير منشورة بعد في Supabase (404): يرجى نشر الدالة من دليل النشر في الإعدادات. لا تمنح anon صلاحية قراءة profiles.$suffix"
+            code == 401 && errCode == "INVALID_GATEWAY_TOKEN" ->
+                "رمز بوابة المشتركين (SMS_GATEWAY_TOKEN) غير مطابق أو مفقود (401): تحقق من مطابقة الرمز في الإعدادات مع سر الخادم في Supabase.$suffix"
+            (code == 401 || code == 403) &&
+                (errCode == "42501" || body.contains("42501") || body.contains("permission denied", ignoreCase = true)) ->
+                "تم رفض صلاحية قراءة الجدول من قاعدة البيانات ($code / 42501): تأكد من استخدام Edge Function مع SUPABASE_SERVICE_ROLE_KEY على الخادم فقط.$suffix"
+            code == 401 ->
+                "غير مصرح باستدعاء دالة «$functionName» (401): تحقق من مفتاح anon العام ورمز SMS_GATEWAY_TOKEN.$suffix"
+            code == 403 ->
+                "تم رفض الوصول إلى دالة «$functionName» (403): تحقق من صلاحيات الدالة وإعداداتها في Supabase.$suffix"
+            code == 500 && errCode == "GATEWAY_TOKEN_NOT_CONFIGURED" ->
+                "سر SMS_GATEWAY_TOKEN غير مضبوط على خادم Supabase (500): نفّذ أمر supabase secrets set ثم أعد المحاولة.$suffix"
+            code == 500 && errCode == "SERVER_MISCONFIGURED" ->
+                "إعدادات الخادم داخل Edge Function غير مكتملة (500): تأكد من توفر SUPABASE_URL و SUPABASE_SERVICE_ROLE_KEY على الخادم.$suffix"
+            code in 500..599 ->
+                "خطأ مؤقت في دالة «$functionName» ($code).$suffix"
+            else ->
+                "تعذر الاتصال بدالة «$functionName» ($code).$suffix"
+        }
+    }
+
     fun mapHttpError(code: Int, body: String, tableName: String? = null): String {
         val target = tableName?.let { "«$it»" } ?: "الجدول المطلوب"
         val detail = extractPostgrestDetail(body)
         val detailSuffix = if (detail.isNotBlank()) "\nالتفاصيل: $detail" else ""
-        return when (code) {
-            400 -> "طلب غير صالح من Supabase عند قراءة $target (400): تحقق من أسماء الأعمدة أو صيغة الاستعلام.$detailSuffix"
-            401 -> "غير مصرح بالاتصال بـ Supabase (401): مفتاح API غير صحيح أو منتهي الصلاحية.$detailSuffix"
-            403 -> "تم رفض الوصول إلى $target (403): تحقق من صلاحيات RLS أو استخدم مفتاح بصلاحيات قراءة مناسبة.$detailSuffix"
-            404 -> "الجدول $target غير موجود في Supabase (404): تأكد من وجود الجدول في مخطط public ومطابقة اسمه في الإعدادات.$detailSuffix"
-            in 500..599 -> "خطأ مؤقت في خادم Supabase ($code) أثناء قراءة $target.$detailSuffix"
-            else -> "خطأ اتصال Supabase ($code) عند قراءة $target.$detailSuffix"
+        val isPermissionDenied = body.contains("42501") ||
+            body.contains("permission denied", ignoreCase = true)
+
+        return when {
+            isPermissionDenied ->
+                "تم رفض صلاحية قراءة $target ($code / 42501): لا يُسمح لدور anon بقراءة بيانات المشتركين مباشرة. استخدم دالة Edge Function الآمنة من الإعدادات دون منح anon صلاحية القراءة.$detailSuffix"
+            code == 400 ->
+                "طلب غير صالح من Supabase عند قراءة $target (400): تحقق من أسماء الأعمدة أو صيغة الاستعلام.$detailSuffix"
+            code == 401 ->
+                "غير مصرح بالاتصال بـ Supabase (401): مفتاح API غير صحيح أو منتهي الصلاحية.$detailSuffix"
+            code == 403 ->
+                "تم رفض الوصول إلى $target (403): تحقق من صلاحيات RLS أو استخدم دالة Edge Function الآمنة.$detailSuffix"
+            code == 404 ->
+                "الجدول $target غير موجود في Supabase (404): تأكد من وجود الجدول في مخطط public ومطابقة اسمه في الإعدادات.$detailSuffix"
+            code in 500..599 ->
+                "خطأ مؤقت في خادم Supabase ($code) أثناء قراءة $target.$detailSuffix"
+            else ->
+                "خطأ اتصال Supabase ($code) عند قراءة $target.$detailSuffix"
         }
     }
 
@@ -787,6 +1071,13 @@ class SupabaseClient(
 
             CREATE INDEX IF NOT EXISTS idx_sms_dispatches_campaign_phone
               ON public.sms_campaign_dispatches (campaign_id, phone_normalized);
+        """.trimIndent()
+
+        val EDGE_FUNCTION_DEPLOY_COMMANDS = """
+            supabase login
+            supabase link --project-ref <PROJECT_REF>
+            supabase secrets set SMS_GATEWAY_TOKEN="<STRONG_RANDOM_TOKEN_MIN_16_CHARS>"
+            supabase functions deploy get-subscribers --no-verify-jwt
         """.trimIndent()
 
         fun defaultOkHttpClient(): OkHttpClient {

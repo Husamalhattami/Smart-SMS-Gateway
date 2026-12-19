@@ -9,6 +9,7 @@ import com.example.data.local.CampaignSummaryRow
 import com.example.data.local.GatewayConfig
 import com.example.data.local.OptOutEntity
 import com.example.data.local.OtpMessageEntity
+import com.example.data.local.SupabaseKeySecurity
 import com.example.data.remote.SubscriberInfo
 import com.example.data.remote.SubscriberStats
 import com.example.data.remote.SubscriptionStatus
@@ -61,6 +62,7 @@ data class AudienceEstimate(
 data class SubscribersUiState(
     val config: GatewayConfig = GatewayConfig(),
     val hasStoredApiKey: Boolean = false,
+    val hasStoredGatewayToken: Boolean = false,
     val sims: List<SimSlotInfo> = emptyList(),
     val subscribers: List<SubscriberInfo> = emptyList(),
     val filteredSubscribers: List<SubscriberInfo> = emptyList(),
@@ -220,6 +222,7 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
         SubscribersUiState(
             config = core.config,
             hasStoredApiKey = secretStorage.hasApiKey(),
+            hasStoredGatewayToken = secretStorage.hasGatewayFunctionToken(),
             sims = sims,
             subscribers = enrichedSubs,
             filteredSubscribers = filtered,
@@ -261,16 +264,24 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
         viewModelScope.launch {
             val config = preferences.configFlow.first()
             val apiKey = secretStorage.getSupabaseApiKey()
+            val gatewayToken = secretStorage.getGatewayFunctionToken()
             if (config.supabaseUrl.isBlank() || apiKey.isBlank()) {
                 if (!silentIfUnconfigured) {
-                    _subscribersError.value = "يرجى ضبط رابط ومفتاح Supabase في تبويب الإعدادات أولاً"
+                    _subscribersError.value = "يرجى ضبط رابط ومفتاح anon الخاص بـ Supabase في تبويب الإعدادات أولاً"
+                }
+                return@launch
+            }
+            if (config.useEdgeFunctionForSubscribers && gatewayToken.isBlank()) {
+                if (!silentIfUnconfigured) {
+                    _subscribersError.value =
+                        "يرجى إدخال رمز بوابة المشتركين (SMS_GATEWAY_TOKEN) في قسم ربط المشتركين بالإعدادات لجلب البيانات بأمان عبر Edge Function."
                 }
                 return@launch
             }
 
             _isLoadingSubscribers.value = true
             _subscribersError.value = null
-            val result = supabaseClient.fetchSubscribers(config, apiKey)
+            val result = supabaseClient.fetchSubscribers(config, apiKey, gatewayToken)
             _isLoadingSubscribers.value = false
 
             if (result.isSuccess) {
@@ -346,6 +357,7 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
             }
             val config = preferences.configFlow.first()
             val apiKey = secretStorage.getSupabaseApiKey()
+            val gatewayToken = secretStorage.getGatewayFunctionToken()
             val currentlyOptedOut = subscriber.localOptOut || phone in _remoteOptOutPhones.value
 
             if (currentlyOptedOut) {
@@ -357,7 +369,8 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
                     phoneNormalized = phone,
                     subscriberName = subscriber.name,
                     reason = null,
-                    optedOut = false
+                    optedOut = false,
+                    gatewayToken = gatewayToken
                 )
                 val suffix = when {
                     remoteSync.getOrNull() == true -> " (وتمت المزامنة عبر الأجهزة)"
@@ -379,7 +392,8 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
                     phoneNormalized = phone,
                     subscriberName = subscriber.name,
                     reason = reason,
-                    optedOut = true
+                    optedOut = true,
+                    gatewayToken = gatewayToken
                 )
                 if (remoteSync.getOrNull() == true) {
                     _remoteOptOutPhones.value = _remoteOptOutPhones.value + phone
@@ -498,9 +512,19 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
         endDateColumn: String,
         statusColumn: String,
         optOutColumn: String,
-        renewalTemplate: String
+        renewalTemplate: String,
+        edgeFunctionName: String = GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME,
+        gatewayToken: String = ""
     ) {
         viewModelScope.launch {
+            val cleanToken = gatewayToken.trim()
+            if (cleanToken.isNotBlank() && SupabaseKeySecurity.isServiceRoleKey(cleanToken)) {
+                _snackbarEvents.emit(SupabaseKeySecurity.SERVICE_ROLE_FORBIDDEN_MESSAGE)
+                return@launch
+            }
+            if (cleanToken.isNotBlank()) {
+                secretStorage.saveGatewayFunctionToken(cleanToken)
+            }
             preferences.updateSubscribersSettings(
                 profilesTableName = profilesTableName,
                 subscriptionsTableName = subscriptionsTableName,
@@ -512,9 +536,11 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
                 endDateColumn = endDateColumn,
                 statusColumn = statusColumn,
                 optOutColumn = optOutColumn,
-                renewalTemplate = renewalTemplate
+                renewalTemplate = renewalTemplate,
+                edgeFunctionName = edgeFunctionName,
+                useEdgeFunctionForSubscribers = true
             )
-            _snackbarEvents.emit("تم حفظ إعدادات ربط جداول المشتركين")
+            _snackbarEvents.emit("تم حفظ إعدادات ربط المشتركين عبر Edge Function الآمنة")
             refreshSubscribers(silentIfUnconfigured = false)
         }
     }

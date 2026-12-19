@@ -1,0 +1,2 @@
+[functions.get-subscribers]
+verify_jwt = false

@@ -947,7 +947,7 @@ fun SupabaseSqlGuideDialog(onDismiss: () -> Unit) {
                     }
                 }
                 Text(
-                    text = "تنبيه أمني: استخدم مفتاح Service Role أو مفتاح مخصص بصلاحيات RLS محدودة بجدول otp_requests فقط، ولا تضع هذا المفتاح داخل تطبيق المستخدمين النهائي.",
+                    text = "تنبيه أمني: لا تضع مفتاح service_role داخل تطبيق Android أبداً. استخدم مفتاح anon العام مع سياسات RLS محدودة لجدول otp_requests فقط، واستخدم دالة Edge Function الآمنة لقراءة المشتركين.",
                     style = MaterialTheme.typography.bodySmall,
                     color = AmberWarning
                 )
@@ -1028,6 +1028,79 @@ fun CoordinationSqlGuideDialog(onDismiss: () -> Unit) {
                 Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(if (copied) "تم النسخ!" else "نسخ كود SQL")
+            }
+        }
+    )
+}
+
+@Composable
+fun EdgeFunctionGuideDialog(onDismiss: () -> Unit) {
+    val clipboard = LocalClipboardManager.current
+    var copied by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "نشر دالة get-subscribers الآمنة",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "إغلاق")
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "لإصلاح خطأ (401 / 42501 permission denied for table profiles) دون منح anon صلاحية قراءة الجدول، انشر الدالة الموجودة في المجلد supabase/functions/get-subscribers باستخدام الأوامر التالية:",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Text(
+                            text = SupabaseClient.EDGE_FUNCTION_DEPLOY_COMMANDS,
+                            modifier = Modifier.padding(12.dp),
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+                Text(
+                    text = "بعد النشر، أدخل نفس قيمة SMS_GATEWAY_TOKEN في حقل رمز البوابة داخل الإعدادات. يبقى مفتاح SUPABASE_SERVICE_ROLE_KEY داخل خادم Supabase فقط.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    clipboard.setText(AnnotatedString(SupabaseClient.EDGE_FUNCTION_DEPLOY_COMMANDS))
+                    copied = true
+                },
+                modifier = Modifier.height(48.dp)
+            ) {
+                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(if (copied) "تم النسخ!" else "نسخ الأوامر")
             }
         }
     )

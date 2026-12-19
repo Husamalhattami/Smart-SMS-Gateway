@@ -45,7 +45,9 @@ data class GatewayConfig(
     val subEndDateColumn: String = DEFAULT_END_DATE_COLUMN,
     val subStatusColumn: String = DEFAULT_STATUS_COLUMN,
     val subOptOutColumn: String = DEFAULT_OPT_OUT_COLUMN,
-    val renewalTemplate: String = DEFAULT_RENEWAL_TEMPLATE
+    val renewalTemplate: String = DEFAULT_RENEWAL_TEMPLATE,
+    val edgeFunctionName: String = DEFAULT_EDGE_FUNCTION_NAME,
+    val useEdgeFunctionForSubscribers: Boolean = true
 ) {
     companion object {
         const val DEFAULT_PROFILES_TABLE = "profiles"
@@ -58,6 +60,7 @@ data class GatewayConfig(
         const val DEFAULT_END_DATE_COLUMN = "ends_at"
         const val DEFAULT_STATUS_COLUMN = "status"
         const val DEFAULT_OPT_OUT_COLUMN = "marketing_opt_out"
+        const val DEFAULT_EDGE_FUNCTION_NAME = "get-subscribers"
         const val DEFAULT_RENEWAL_TEMPLATE =
             "مرحبًا بك 🌟\nنود إشعارك بأن باقتك الحالية في تطبيق حساب العامل الذكي قاربت على الانتهاء.\nيرجى تجديد باقتك قبل انتهاء صلاحيتها لضمان استمرار الاستفادة من خدمات التطبيق دون انقطاع.\nشكرًا لثقتك بنا ❤️"
     }
@@ -93,6 +96,8 @@ class GatewayPreferences(private val context: Context) {
         val SUB_STATUS_COL = stringPreferencesKey("sub_status_col")
         val SUB_OPTOUT_COL = stringPreferencesKey("sub_optout_col")
         val RENEWAL_TEMPLATE = stringPreferencesKey("renewal_template")
+        val EDGE_FUNCTION_NAME = stringPreferencesKey("edge_function_name")
+        val USE_EDGE_FUNCTION = booleanPreferencesKey("use_edge_function_for_subscribers")
 
         // Legacy keys kept only to auto-migrate away from old "subscribers" table
         val LEGACY_SUBSCRIBERS_TABLE = stringPreferencesKey("subscribers_table")
@@ -180,7 +185,11 @@ class GatewayPreferences(private val context: Context) {
                 ?: GatewayConfig.DEFAULT_OPT_OUT_COLUMN,
             renewalTemplate = prefs[Keys.RENEWAL_TEMPLATE]?.ifBlank {
                 GatewayConfig.DEFAULT_RENEWAL_TEMPLATE
-            } ?: GatewayConfig.DEFAULT_RENEWAL_TEMPLATE
+            } ?: GatewayConfig.DEFAULT_RENEWAL_TEMPLATE,
+            edgeFunctionName = prefs[Keys.EDGE_FUNCTION_NAME]?.trim()?.ifBlank {
+                GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME
+            } ?: GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME,
+            useEdgeFunctionForSubscribers = prefs[Keys.USE_EDGE_FUNCTION] ?: true
         )
     }
 
@@ -229,7 +238,9 @@ class GatewayPreferences(private val context: Context) {
         endDateColumn: String,
         statusColumn: String,
         optOutColumn: String,
-        renewalTemplate: String
+        renewalTemplate: String,
+        edgeFunctionName: String = GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME,
+        useEdgeFunctionForSubscribers: Boolean = true
     ) {
         context.gatewayDataStore.edit { prefs ->
             val cleanProfiles = profilesTableName.trim()
@@ -253,6 +264,10 @@ class GatewayPreferences(private val context: Context) {
             prefs[Keys.RENEWAL_TEMPLATE] = renewalTemplate.trim().ifBlank {
                 GatewayConfig.DEFAULT_RENEWAL_TEMPLATE
             }
+            prefs[Keys.EDGE_FUNCTION_NAME] = edgeFunctionName.trim().ifBlank {
+                GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME
+            }
+            prefs[Keys.USE_EDGE_FUNCTION] = useEdgeFunctionForSubscribers
             prefs.remove(Keys.LEGACY_SUBSCRIBERS_TABLE)
         }
     }
