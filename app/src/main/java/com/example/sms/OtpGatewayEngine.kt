@@ -549,6 +549,14 @@ class OtpGatewayEngine(
 
         // 1. Strict source authorization check: never dispatch unauthorized requests
         if (!req.authorized) {
+            val rejectionReason = when {
+                !req.sourceAppAllowed && !req.authFlagAllowed ->
+                    "تم رفض الطلب: المصدر غير مصرح به (${req.sourceApp ?: "غير محدد"}) كما أن is_authorized=${req.rawAuthFlag ?: "false"}"
+                !req.sourceAppAllowed ->
+                    "تم رفض الطلب: اسم المصدر غير مصرح به أو غير مسجل في القائمة المعتمدة (${req.sourceApp ?: "غير محدد"})"
+                else ->
+                    "تم رفض الطلب: الحقل is_authorized=${req.rawAuthFlag ?: "false"} غير مصرح به رغم أن المصدر (${req.sourceApp ?: "غير محدد"}) معتمد — تأكد من ضبط is_authorized = true لطلبات OTP في قاعدة البيانات أو SMS Hook"
+            }
             dao.insertIfAbsent(
                 OtpMessageEntity(
                     id = "remote-${req.remoteId}",
@@ -559,7 +567,7 @@ class OtpGatewayEngine(
                     messageBody = "",
                     status = OtpStatus.FAILED,
                     maxRetries = config.maxRetries,
-                    lastError = "تم رفض الطلب: مصدر غير مصرح به أو غير موثوق (${req.sourceApp ?: "غير محدد"})",
+                    lastError = rejectionReason,
                     syncedToSupabase = false,
                     createdAt = now,
                     updatedAt = now,

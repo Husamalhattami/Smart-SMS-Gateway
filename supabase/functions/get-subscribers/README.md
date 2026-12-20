@@ -78,5 +78,7 @@ ALTER TABLE public.otp_requests
   ADD COLUMN IF NOT EXISTS reward_reason text,
   ADD COLUMN IF NOT EXISTS reward_details text,
   ADD COLUMN IF NOT EXISTS source_app text,
-  ADD COLUMN IF NOT EXISTS is_authorized boolean DEFAULT true;
+  ADD COLUMN IF NOT EXISTS is_authorized boolean NOT NULL DEFAULT false; -- fail-closed: يجب أن يضبط الخادم/SMS Hook القيمة true صراحةً
 ```
+
+> **ملاحظة أمنية:** لا تجعل القيمة الافتراضية `DEFAULT true` حتى لا يُفوَّض أي صف يُدرَج دون تفويض صريح. يجب أن يضبط **SMS Hook** (باستخدام صلاحية الخادم `service_role` أو `SECURITY DEFINER`) القيم `source_app = 'smart_worker'` و`request_type = 'otp'` و`is_authorized = true` عند إنشاء طلب OTP مشروع.

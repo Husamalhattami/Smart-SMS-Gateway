@@ -17,6 +17,7 @@ import java.net.ConnectException
 import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 
@@ -33,7 +34,10 @@ data class RemoteOtpRequest(
     val rewardDetails: String? = null,
     val sourceApp: String? = null,
     val authorized: Boolean = true,
-    val rawStatus: String = "pending"
+    val rawStatus: String = "pending",
+    val authFlagAllowed: Boolean = true,
+    val sourceAppAllowed: Boolean = true,
+    val rawAuthFlag: String? = null
 ) {
     val isRewardRequest: Boolean
         get() = requestType.equals("REWARD", ignoreCase = true) ||
@@ -167,9 +171,14 @@ class SupabaseClient(
                     )
                 )
                 if (edgeCheck.isSuccess) {
-                    val rows = (edgeCheck.getOrThrow()["requests"] as? List<*>).orEmpty()
+                    @Suppress("UNCHECKED_CAST")
+                    val rows = (edgeCheck.getOrThrow()["requests"] as? List<*>)
+                        ?.mapNotNull { it as? Map<String, Any?> }
+                        .orEmpty()
+                    val parsed = rows.mapNotNull { parseRemoteRequestRow(it, config) }
+                    val authWarning = buildAuthDiagnosticSummary(parsed)
                     return@withContext Result.success(
-                        "تم الاتصال بجدول «${config.tableName}» عبر دالة «$fnName» بنجاح (الطلبات المعلقة المرئية: ${rows.size})"
+                        "تم الاتصال بجدول «${config.tableName}» عبر دالة «$fnName» بنجاح (الطلبات المعلقة المرئية: ${rows.size})$authWarning"
                     )
                 }
                 val edgeErr = edgeCheck.exceptionOrNull()
@@ -209,8 +218,8 @@ class SupabaseClient(
                         throw IllegalStateException(mapHttpError(response.code, errBody, config.tableName))
                     }
                     val pendingCheck = fetchPendingViaRest(config, apiKey, 5)
-                    val pendingNote = pendingCheck.getOrNull()?.let {
-                        " — الطلبات المعلقة الجاهزة للقراءة: ${it.size}"
+                    val pendingNote = pendingCheck.getOrNull()?.let { rows ->
+                        " — الطلبات المعلقة الجاهزة للقراءة: ${rows.size}${buildAuthDiagnosticSummary(rows)}"
                     }.orEmpty()
                     "تم الاتصال بـ Supabase والتحقق من جدول «${config.tableName}» بنجاح$pendingNote$edgeNote"
                 }
@@ -381,18 +390,25 @@ class SupabaseClient(
         val rewardDetails = listOf("reward_details", "details", "description")
             .firstNotNullOfOrNull { row[it]?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
 
-        val sourceApp = listOf("source_app", "origin", "app_source")
-            .firstNotNullOfOrNull { row[it]?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        val rawSourceApp = listOf("source_app", "origin", "app_source")
+            .firstNotNullOfOrNull { row[it]?.toString()?.let(::normalizeSourceApp) }
 
         val explicitAuthFlag = row["is_authorized"] ?: row["authorized"]
+        val rawAuthFlagStr = explicitAuthFlag?.toString()?.trim()?.takeIf { it.isNotEmpty() }
         val authFlagOk = when (explicitAuthFlag) {
             is Boolean -> explicitAuthFlag
-            is String -> !explicitAuthFlag.equals("false", ignoreCase = true) &&
-                explicitAuthFlag.trim() != "0"
+            is String -> {
+                val lowered = normalizeSourceApp(explicitAuthFlag)?.lowercase(Locale.ROOT).orEmpty()
+                when (lowered) {
+                    "false", "0", "f", "no", "off" -> false
+                    else -> true
+                }
+            }
             is Number -> explicitAuthFlag.toInt() != 0
             else -> true
         }
-        val sourceAllowed = sourceApp == null || sourceApp.lowercase() in ALLOWED_SOURCE_APPS
+        val sourceAllowed = rawSourceApp == null ||
+            rawSourceApp.lowercase(Locale.ROOT) in ALLOWED_SOURCE_APPS
 
         val rawStatusVal = row[config.statusColumn]?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: "pending"
 
@@ -407,10 +423,31 @@ class SupabaseClient(
             rewardValue = rewardValue,
             rewardReason = rewardReason,
             rewardDetails = rewardDetails,
-            sourceApp = sourceApp,
+            sourceApp = rawSourceApp,
             authorized = authFlagOk && sourceAllowed,
-            rawStatus = rawStatusVal
+            rawStatus = rawStatusVal,
+            authFlagAllowed = authFlagOk,
+            sourceAppAllowed = sourceAllowed,
+            rawAuthFlag = rawAuthFlagStr
         )
+    }
+
+    private fun buildAuthDiagnosticSummary(rows: List<RemoteOtpRequest>): String {
+        val blockedByFlag = rows.count { it.sourceAppAllowed && !it.authFlagAllowed }
+        val blockedBySource = rows.count { !it.sourceAppAllowed }
+        return buildList {
+            if (blockedByFlag > 0) {
+                add("تنبيه: $blockedByFlag طلب معلق قيمته is_authorized=false رغم أن المصدر معتمد")
+            }
+            if (blockedBySource > 0) {
+                val names = rows.filter { !it.sourceAppAllowed }
+                    .mapNotNull { it.sourceApp }
+                    .distinct()
+                    .take(3)
+                    .joinToString("، ")
+                add("تنبيه: $blockedBySource طلب معلق من مصدر غير معتمد ($names)")
+            }
+        }.joinToString(" | ").let { if (it.isNotEmpty()) "\n$it" else "" }
     }
 
     suspend fun claimRequest(
@@ -1367,6 +1404,24 @@ class SupabaseClient(
             "worker_account",
             "حساب العامل الذكي"
         )
+
+        private val INVISIBLE_CHARS_REGEX = Regex("[\\u200B-\\u200F\\u202A-\\u202E\\u2060\\uFEFF]")
+
+        fun normalizeSourceApp(raw: String?): String? {
+            if (raw == null) return null
+            var cleaned = raw
+                .replace('\u00A0', ' ')
+                .replace(INVISIBLE_CHARS_REGEX, "")
+                .trim()
+                .replace(Regex("\\s+"), " ")
+            if (cleaned.length >= 2 &&
+                ((cleaned.startsWith("\"") && cleaned.endsWith("\"")) ||
+                    (cleaned.startsWith("'") && cleaned.endsWith("'")))
+            ) {
+                cleaned = cleaned.substring(1, cleaned.length - 1).trim()
+            }
+            return cleaned.takeIf { it.isNotEmpty() }
+        }
 
         val COORDINATION_SQL_SCHEMA = """
             -- جداول مساعدة اختيارية لمنع التكرار وإلغاء الرسائل التسويقية عبر أكثر من جهاز

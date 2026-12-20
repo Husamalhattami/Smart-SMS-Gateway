@@ -484,7 +484,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
               reward_reason text,
               reward_details text,
               source_app text DEFAULT 'smart_worker',
-              is_authorized boolean NOT NULL DEFAULT true,
+              is_authorized boolean NOT NULL DEFAULT false, -- fail-closed: يجب أن يضبط SMS Hook القيمة true صراحةً لطلبات OTP الموثوقة
               status text NOT NULL DEFAULT 'pending',
               retry_count integer NOT NULL DEFAULT 0,
               error_message text,

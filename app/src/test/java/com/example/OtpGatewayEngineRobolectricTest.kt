@@ -485,4 +485,141 @@ class OtpGatewayEngineRobolectricTest {
         assertEquals(1, cycle.dispatchedCount)
         assertTrue(claimedUpper)
     }
+
+    @Test
+    fun `smart_worker with invisible chars quotes or uppercase is accepted while is_authorized false stays strictly rejected`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 10,
+            maxRetries = 3,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        val rowsJson = """
+            [
+              {
+                "id": "sw-clean-1",
+                "phone": "771234567",
+                "otp_code": "111222",
+                "status": "pending",
+                "source_app": "\u200B\"SMART_WORKER\"\uFEFF\u00A0",
+                "is_authorized": true
+              },
+              {
+                "id": "sw-flag-false",
+                "phone": "771234568",
+                "otp_code": "333444",
+                "status": "pending",
+                "source_app": "smart_worker",
+                "is_authorized": false
+              },
+              {
+                "id": "sw-flag-f",
+                "phone": "771234569",
+                "otp_code": "555666",
+                "status": "pending",
+                "source_app": "smart_worker",
+                "is_authorized": "f"
+              },
+              {
+                "id": "evil-src-1",
+                "phone": "771234570",
+                "otp_code": "777888",
+                "status": "pending",
+                "source_app": "smart_worker_fake",
+                "is_authorized": true
+              }
+            ]
+        """.trimIndent()
+
+        var fetched = false
+        val okHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val body = when {
+                req.method == "GET" && url.contains("status=eq.pending") && !fetched -> {
+                    fetched = true
+                    rowsJson
+                }
+                req.method == "GET" -> "[]"
+                req.method == "PATCH" && url.contains("status=eq.pending") ->
+                    """[{"id":"ok","status":"processing"}]"""
+                else -> """[{"id":"ok"}]"""
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+
+        val testEngine = OtpGatewayEngine(
+            dao = db.otpMessageDao(),
+            preferences = prefs,
+            secretStorage = FakeSecretStorage("valid-test-key"),
+            supabaseClient = SupabaseClient(okHttp),
+            smsDispatcher = AndroidSmsDispatcher(context),
+            simCardManager = SimCardManager(context),
+            clock = { fakeClock.get() }
+        )
+
+        val cycle = testEngine.runCycle()
+        assertEquals(4, cycle.fetchedCount)
+        assertEquals("Only normalized authorized smart_worker row may be dispatched", 1, cycle.dispatchedCount)
+
+        val accepted = db.otpMessageDao().getByRemoteId("sw-clean-1")!!
+        assertEquals(OtpStatus.SENDING, accepted.status)
+
+        val rejectedFlag = db.otpMessageDao().getByRemoteId("sw-flag-false")!!
+        assertEquals(OtpStatus.FAILED, rejectedFlag.status)
+        assertTrue(rejectedFlag.lastError.orEmpty().contains("is_authorized=false"))
+        assertTrue(rejectedFlag.lastError.orEmpty().contains("smart_worker"))
+        assertTrue(rejectedFlag.lastError.orEmpty().contains("معتمد"))
+
+        val rejectedF = db.otpMessageDao().getByRemoteId("sw-flag-f")!!
+        assertEquals(OtpStatus.FAILED, rejectedF.status)
+        assertTrue(rejectedF.lastError.orEmpty().contains("is_authorized=f"))
+
+        val rejectedEvil = db.otpMessageDao().getByRemoteId("evil-src-1")!!
+        assertEquals(OtpStatus.FAILED, rejectedEvil.status)
+        assertTrue(rejectedEvil.lastError.orEmpty().contains("smart_worker_fake"))
+        assertTrue(rejectedEvil.lastError.orEmpty().contains("غير مسجل"))
+    }
+
+    @Test
+    fun `testConnection warns when pending rows have is_authorized false`() = runTest {
+        val okHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val body = when {
+                url.contains("status=eq.pending") ->
+                    """[{"id":"p1","phone":"771234567","otp_code":"123456","status":"pending","source_app":"smart_worker","is_authorized":false}]"""
+                else -> """[{"id":"p1","status":"pending"}]"""
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+
+        val client = SupabaseClient(okHttp)
+        val res = client.testConnection(
+            config = GatewayConfig(supabaseUrl = "https://demo-project.supabase.co"),
+            apiKey = "valid-test-key"
+        )
+        assertTrue(res.isSuccess)
+        val msg = res.getOrThrow()
+        assertTrue("Expected is_authorized=false warning in: $msg", msg.contains("is_authorized=false"))
+    }
 }
