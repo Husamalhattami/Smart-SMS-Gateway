@@ -448,20 +448,38 @@ Deno.serve(async (req: Request) => {
       const rawLimit = typeof body["limit"] === "number" ? body["limit"] : 20;
       const limit = Math.min(Math.max(Math.trunc(rawLimit), 1), 50);
 
-      const url = `${supabaseUrl}/rest/v1/${encodeURIComponent(queueTable)}?${encodeURIComponent(statusCol)}=eq.pending&order=created_at.asc&limit=${limit}`;
-      const res = await fetch(url, {
-        method: "GET",
-        headers: {
-          apikey: serviceRoleKey,
-          Authorization: `Bearer ${serviceRoleKey}`,
-          Accept: "application/json",
-        },
-      });
-      const text = await res.text();
-      if (!res.ok) {
-        return jsonResponse({ code: "QUEUE_FETCH_ERROR", details: text.slice(0, 200) }, res.status);
+      const basePath = `${supabaseUrl}/rest/v1/${encodeURIComponent(queueTable)}`;
+      const fetchWith = async (statusVal: string, orderByCreated: boolean) => {
+        const orderPart = orderByCreated ? "&order=created_at.asc" : "";
+        const qUrl = `${basePath}?${encodeURIComponent(statusCol)}=eq.${encodeURIComponent(statusVal)}${orderPart}&limit=${limit}`;
+        const r = await fetch(qUrl, {
+          method: "GET",
+          headers: {
+            apikey: serviceRoleKey,
+            Authorization: `Bearer ${serviceRoleKey}`,
+            Accept: "application/json",
+          },
+        });
+        return { ok: r.ok, status: r.status, text: await r.text() };
+      };
+
+      let fetchRes = await fetchWith("pending", true);
+      if (!fetchRes.ok && (fetchRes.text.includes("created_at") || fetchRes.text.includes("42703") || fetchRes.text.includes("PGRST204"))) {
+        fetchRes = await fetchWith("pending", false);
       }
-      const rows = text.trim() ? JSON.parse(text) : [];
+      if (!fetchRes.ok) {
+        return jsonResponse({ code: "QUEUE_FETCH_ERROR", details: fetchRes.text.slice(0, 200) }, fetchRes.status);
+      }
+      let rows = fetchRes.text.trim() ? JSON.parse(fetchRes.text) : [];
+      if (!Array.isArray(rows) || rows.length === 0) {
+        const upperRes = await fetchWith("PENDING", false);
+        if (upperRes.ok) {
+          const upperRows = upperRes.text.trim() ? JSON.parse(upperRes.text) : [];
+          if (Array.isArray(upperRows) && upperRows.length > 0) {
+            rows = upperRows;
+          }
+        }
+      }
       return jsonResponse({ requests: Array.isArray(rows) ? rows : [] });
     }
 
@@ -473,11 +491,13 @@ Deno.serve(async (req: Request) => {
       const statusCol = safeIdentifier(body["statusCol"], "status");
       const remoteId = typeof body["remoteId"] === "string" ? body["remoteId"].trim().slice(0, 120) : "";
       const deviceId = typeof body["gatewayId"] === "string" ? body["gatewayId"].trim().slice(0, 64) : "";
+      const expectedRaw = typeof body["expectedStatus"] === "string" ? body["expectedStatus"].trim() : "pending";
+      const expectedStatus = expectedRaw === "PENDING" ? "PENDING" : "pending";
       if (!remoteId) {
         return jsonResponse({ code: "INVALID_REMOTE_ID", message: "Missing remoteId." }, 400);
       }
 
-      const url = `${supabaseUrl}/rest/v1/${encodeURIComponent(queueTable)}?id=eq.${encodeURIComponent(remoteId)}&${encodeURIComponent(statusCol)}=eq.pending`;
+      const url = `${supabaseUrl}/rest/v1/${encodeURIComponent(queueTable)}?id=eq.${encodeURIComponent(remoteId)}&${encodeURIComponent(statusCol)}=eq.${encodeURIComponent(expectedStatus)}`;
       const res = await fetch(url, {
         method: "PATCH",
         headers: {
@@ -492,7 +512,7 @@ Deno.serve(async (req: Request) => {
         }),
       });
       const text = await res.text();
-      if (!res.ok && (text.includes("gateway_id") || text.includes("PGRST204"))) {
+      if (!res.ok && (text.includes("gateway_id") || text.includes("PGRST204") || text.includes("42703"))) {
         const retryRes = await fetch(url, {
           method: "PATCH",
           headers: {
@@ -545,10 +565,21 @@ Deno.serve(async (req: Request) => {
           apikey: serviceRoleKey,
           Authorization: `Bearer ${serviceRoleKey}`,
           "Content-Type": "application/json",
+          Prefer: "return=representation",
         },
         body: JSON.stringify(payload),
       });
+      const respText = await res.text();
       if (!res.ok) {
+        const missingCol = respText.includes("PGRST204") ||
+          respText.includes("42703") ||
+          respText.includes("retry_count") ||
+          respText.includes("error_message") ||
+          respText.includes("sent_at") ||
+          respText.includes("sim_info");
+        if (!missingCol) {
+          return jsonResponse({ code: "QUEUE_STATUS_ERROR", details: respText.slice(0, 200) }, res.status);
+        }
         // Fallback minimal update if optional columns do not exist
         const fallbackRes = await fetch(url, {
           method: "PATCH",
@@ -556,14 +587,19 @@ Deno.serve(async (req: Request) => {
             apikey: serviceRoleKey,
             Authorization: `Bearer ${serviceRoleKey}`,
             "Content-Type": "application/json",
+            Prefer: "return=representation",
           },
           body: JSON.stringify({ [statusCol]: status }),
         });
+        const fallbackText = await fallbackRes.text();
         if (!fallbackRes.ok) {
-          return jsonResponse({ code: "QUEUE_STATUS_ERROR", details: (await fallbackRes.text()).slice(0, 200) }, fallbackRes.status);
+          return jsonResponse({ code: "QUEUE_STATUS_ERROR", details: fallbackText.slice(0, 200) }, fallbackRes.status);
         }
+        const fallbackRows = fallbackText.trim() ? JSON.parse(fallbackText) : [];
+        return jsonResponse({ updated: Array.isArray(fallbackRows) && fallbackRows.length > 0 });
       }
-      return jsonResponse({ updated: true });
+      const updatedRows = respText.trim() ? JSON.parse(respText) : [];
+      return jsonResponse({ updated: Array.isArray(updatedRows) && updatedRows.length > 0 });
     }
 
     if (action === "update_dispatch_status") {

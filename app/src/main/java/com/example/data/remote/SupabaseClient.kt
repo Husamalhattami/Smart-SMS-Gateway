@@ -32,7 +32,8 @@ data class RemoteOtpRequest(
     val rewardReason: String? = null,
     val rewardDetails: String? = null,
     val sourceApp: String? = null,
-    val authorized: Boolean = true
+    val authorized: Boolean = true,
+    val rawStatus: String = "pending"
 ) {
     val isRewardRequest: Boolean
         get() = requestType.equals("REWARD", ignoreCase = true) ||
@@ -132,7 +133,11 @@ class SupabaseClient(
         return null
     }
 
-    suspend fun testConnection(config: GatewayConfig, apiKey: String): Result<String> =
+    suspend fun testConnection(
+        config: GatewayConfig,
+        apiKey: String,
+        gatewayToken: String = ""
+    ): Result<String> =
         withContext(Dispatchers.IO) {
             validateUrlAndIdentifier(config)?.let {
                 return@withContext Result.failure(IllegalArgumentException(it))
@@ -142,6 +147,40 @@ class SupabaseClient(
             }
             if (SupabaseKeySecurity.isServiceRoleKey(apiKey)) {
                 return@withContext Result.failure(IllegalArgumentException(SupabaseKeySecurity.SERVICE_ROLE_FORBIDDEN_MESSAGE))
+            }
+
+            val cleanToken = gatewayToken.trim()
+            val edgeNote = if (config.useEdgeFunctionForSubscribers && cleanToken.isNotBlank() &&
+                !SupabaseKeySecurity.isServiceRoleKey(cleanToken)
+            ) {
+                val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
+                val edgeCheck = callEdgeFunction(
+                    config = config,
+                    anonApiKey = apiKey,
+                    gatewayToken = cleanToken,
+                    fnName = fnName,
+                    payload = mapOf(
+                        "action" to "fetch_pending_requests",
+                        "tableName" to config.tableName,
+                        "statusCol" to config.statusColumn,
+                        "limit" to 5
+                    )
+                )
+                if (edgeCheck.isSuccess) {
+                    val rows = (edgeCheck.getOrThrow()["requests"] as? List<*>).orEmpty()
+                    return@withContext Result.success(
+                        "تم الاتصال بجدول «${config.tableName}» عبر دالة «$fnName» بنجاح (الطلبات المعلقة المرئية: ${rows.size})"
+                    )
+                }
+                val edgeErr = edgeCheck.exceptionOrNull()
+                if (!shouldFallbackFromEdgeToRest(edgeErr)) {
+                    return@withContext Result.failure(
+                        edgeErr ?: IllegalStateException("تعذر التحقق من مسار OTP عبر Edge Function")
+                    )
+                }
+                " (تنبيه: دالة «$fnName» غير محدثة أو غير منشورة — تم التحويل تلقائياً لقراءة REST المباشرة)"
+            } else {
+                ""
             }
 
             val baseUrl = config.supabaseUrl.trim().trimEnd('/').toHttpUrlOrNull()
@@ -169,7 +208,11 @@ class SupabaseClient(
                     if (!response.isSuccessful) {
                         throw IllegalStateException(mapHttpError(response.code, errBody, config.tableName))
                     }
-                    "تم الاتصال بـ Supabase والتحقق من جدول «${config.tableName}» بنجاح"
+                    val pendingCheck = fetchPendingViaRest(config, apiKey, 5)
+                    val pendingNote = pendingCheck.getOrNull()?.let {
+                        " — الطلبات المعلقة الجاهزة للقراءة: ${it.size}"
+                    }.orEmpty()
+                    "تم الاتصال بـ Supabase والتحقق من جدول «${config.tableName}» بنجاح$pendingNote$edgeNote"
                 }
             }.recoverCatching { throw mapNetworkException(it) }
         }
@@ -193,7 +236,7 @@ class SupabaseClient(
         val cleanToken = gatewayToken.trim()
         if (config.useEdgeFunctionForSubscribers && cleanToken.isNotBlank() && !SupabaseKeySecurity.isServiceRoleKey(cleanToken)) {
             val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
-            return@withContext callEdgeFunction(
+            val edgeResult = callEdgeFunction(
                 config = config,
                 anonApiKey = apiKey,
                 gatewayToken = cleanToken,
@@ -211,29 +254,97 @@ class SupabaseClient(
                     .orEmpty()
                 rows.mapNotNull { parseRemoteRequestRow(it, config) }
             }
+            if (edgeResult.isSuccess) {
+                return@withContext edgeResult
+            }
+            if (!shouldFallbackFromEdgeToRest(edgeResult.exceptionOrNull())) {
+                return@withContext edgeResult
+            }
+            // Fallback cleanly to direct REST if get-subscribers is not deployed (404) or lacks OTP actions (UNKNOWN_ACTION)
+            val restFallback = fetchPendingViaRest(config, apiKey, limit)
+            return@withContext restFallback.recoverCatching { restErr ->
+                throw IllegalStateException(
+                    "${restErr.message}\n(ملاحظة: تعذر أيضاً استخدام دالة «$fnName»)"
+                )
+            }
         }
 
-        val baseUrl = config.supabaseUrl.trim().trimEnd('/').toHttpUrlOrNull()
-            ?: return@withContext Result.failure(IllegalArgumentException("رابط Supabase غير صالح"))
+        fetchPendingViaRest(config, apiKey, limit)
+    }
 
-        val url = baseUrl.newBuilder()
+    private fun fetchPendingViaRest(
+        config: GatewayConfig,
+        apiKey: String,
+        limit: Int
+    ): Result<List<RemoteOtpRequest>> {
+        val lowerAttempt = queryPendingRowsRest(
+            config = config,
+            apiKey = apiKey,
+            statusValue = "pending",
+            limit = limit,
+            orderByCreatedAt = true
+        )
+        val firstRows = if (lowerAttempt.isSuccess) {
+            lowerAttempt
+        } else {
+            val msg = lowerAttempt.exceptionOrNull()?.message.orEmpty()
+            if (isMissingColumnError(msg, "created_at")) {
+                queryPendingRowsRest(
+                    config = config,
+                    apiKey = apiKey,
+                    statusValue = "pending",
+                    limit = limit,
+                    orderByCreatedAt = false
+                )
+            } else {
+                lowerAttempt
+            }
+        }
+
+        if (firstRows.isFailure) return firstRows
+        val found = firstRows.getOrDefault(emptyList())
+        if (found.isNotEmpty()) return Result.success(found)
+
+        // Secondary check for uppercase 'PENDING' rows inserted by hooks with different casing
+        val upperAttempt = queryPendingRowsRest(
+            config = config,
+            apiKey = apiKey,
+            statusValue = "PENDING",
+            limit = limit,
+            orderByCreatedAt = false
+        )
+        return if (upperAttempt.isSuccess) upperAttempt else Result.success(emptyList())
+    }
+
+    private fun queryPendingRowsRest(
+        config: GatewayConfig,
+        apiKey: String,
+        statusValue: String,
+        limit: Int,
+        orderByCreatedAt: Boolean
+    ): Result<List<RemoteOtpRequest>> {
+        val baseUrl = config.supabaseUrl.trim().trimEnd('/').toHttpUrlOrNull()
+            ?: return Result.failure(IllegalArgumentException("رابط Supabase غير صالح"))
+
+        val urlBuilder = baseUrl.newBuilder()
             .addPathSegment("rest")
             .addPathSegment("v1")
             .addPathSegment(config.tableName)
-            .addQueryParameter(config.statusColumn, "eq.pending")
-            .addQueryParameter("order", "created_at.asc")
+            .addQueryParameter(config.statusColumn, "eq.$statusValue")
             .addQueryParameter("limit", limit.toString())
-            .build()
+        if (orderByCreatedAt) {
+            urlBuilder.addQueryParameter("order", "created_at.asc")
+        }
 
         val request = Request.Builder()
-            .url(url)
+            .url(urlBuilder.build())
             .get()
             .header("apikey", apiKey)
             .header("Authorization", "Bearer $apiKey")
             .header("Accept", "application/json")
             .build()
 
-        runCatching {
+        return runCatching {
             okHttpClient.newCall(request).execute().use { response ->
                 val bodyStr = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
@@ -283,6 +394,8 @@ class SupabaseClient(
         }
         val sourceAllowed = sourceApp == null || sourceApp.lowercase() in ALLOWED_SOURCE_APPS
 
+        val rawStatusVal = row[config.statusColumn]?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: "pending"
+
         return RemoteOtpRequest(
             remoteId = idVal,
             phoneRaw = phoneVal,
@@ -295,7 +408,8 @@ class SupabaseClient(
             rewardReason = rewardReason,
             rewardDetails = rewardDetails,
             sourceApp = sourceApp,
-            authorized = authFlagOk && sourceAllowed
+            authorized = authFlagOk && sourceAllowed,
+            rawStatus = rawStatusVal
         )
     }
 
@@ -304,14 +418,16 @@ class SupabaseClient(
         apiKey: String,
         remoteId: String,
         deviceId: String,
-        gatewayToken: String = ""
+        gatewayToken: String = "",
+        expectedPendingStatus: String = "pending"
     ): Result<Boolean> = withContext(Dispatchers.IO) {
+        val safePendingStatus = expectedPendingStatus.trim().ifBlank { "pending" }
         val cleanToken = gatewayToken.trim()
         if (config.useEdgeFunctionForSubscribers && cleanToken.isNotBlank() &&
             !SupabaseKeySecurity.isServiceRoleKey(apiKey) && !SupabaseKeySecurity.isServiceRoleKey(cleanToken)
         ) {
             val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
-            return@withContext callEdgeFunction(
+            val edgeClaim = callEdgeFunction(
                 config = config,
                 anonApiKey = apiKey,
                 gatewayToken = cleanToken,
@@ -321,9 +437,14 @@ class SupabaseClient(
                     "tableName" to config.tableName,
                     "statusCol" to config.statusColumn,
                     "remoteId" to remoteId,
-                    "gatewayId" to deviceId
+                    "gatewayId" to deviceId,
+                    "expectedStatus" to safePendingStatus
                 )
             ).map { json -> json["claimed"] as? Boolean ?: false }
+
+            if (edgeClaim.isSuccess || !shouldFallbackFromEdgeToRest(edgeClaim.exceptionOrNull())) {
+                return@withContext edgeClaim
+            }
         }
 
         val fullPayload = mapOf(
@@ -335,19 +456,21 @@ class SupabaseClient(
             apiKey = apiKey,
             remoteId = remoteId,
             onlyWhenPending = true,
-            payload = fullPayload
+            payload = fullPayload,
+            expectedPendingStatus = safePendingStatus
         )
         if (firstAttempt.isSuccess) {
             return@withContext Result.success(firstAttempt.getOrDefault(false))
         }
         val err = firstAttempt.exceptionOrNull()?.message.orEmpty()
-        if (err.contains("gateway_id", ignoreCase = true) || err.contains("PGRST204")) {
+        if (isMissingColumnError(err, "gateway_id")) {
             return@withContext patchRow(
                 config = config,
                 apiKey = apiKey,
                 remoteId = remoteId,
                 onlyWhenPending = true,
-                payload = mapOf(config.statusColumn to "processing")
+                payload = mapOf(config.statusColumn to "processing"),
+                expectedPendingStatus = safePendingStatus
             )
         }
         firstAttempt
@@ -369,7 +492,7 @@ class SupabaseClient(
             !SupabaseKeySecurity.isServiceRoleKey(apiKey) && !SupabaseKeySecurity.isServiceRoleKey(cleanToken)
         ) {
             val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
-            return@withContext callEdgeFunction(
+            val edgeReport = callEdgeFunction(
                 config = config,
                 anonApiKey = apiKey,
                 gatewayToken = cleanToken,
@@ -385,7 +508,22 @@ class SupabaseClient(
                     if (sentAtIso != null) put("sentAtIso", sentAtIso)
                     if (simLabel != null) put("simLabel", simLabel)
                 }
-            ).map { Unit }
+            )
+            if (edgeReport.isSuccess) {
+                val updated = edgeReport.getOrThrow()["updated"] as? Boolean ?: true
+                return@withContext if (updated) {
+                    Result.success(Unit)
+                } else {
+                    Result.failure(
+                        IllegalStateException(
+                            "لم يتم تحديث حالة الطلب ($remoteId) إلى «$remoteStatus» في «${config.tableName}» (0 صفوف متأثرة). تحقق من وجود الصف."
+                        )
+                    )
+                }
+            }
+            if (!shouldFallbackFromEdgeToRest(edgeReport.exceptionOrNull())) {
+                return@withContext Result.failure(edgeReport.exceptionOrNull()!!)
+            }
         }
 
         val fullPayload = buildMap<String, Any?> {
@@ -403,7 +541,26 @@ class SupabaseClient(
             payload = fullPayload
         )
         if (firstAttempt.isSuccess) {
-            return@withContext Result.success(Unit)
+            return@withContext if (firstAttempt.getOrDefault(false)) {
+                Result.success(Unit)
+            } else {
+                Result.failure(
+                    IllegalStateException(
+                        "لم يتم تحديث حالة الطلب ($remoteId) في «${config.tableName}» (أعاد Supabase 0 صفوف): تحقق من صلاحية UPDATE في سياسة RLS أو مطابقة المعرّف."
+                    )
+                )
+            }
+        }
+        val firstErr = firstAttempt.exceptionOrNull()?.message.orEmpty()
+        val canTryMinimal = firstErr.contains("PGRST204", ignoreCase = true) ||
+            firstErr.contains("42703", ignoreCase = true) ||
+            firstErr.contains("does not exist", ignoreCase = true) ||
+            firstErr.contains("retry_count", ignoreCase = true) ||
+            firstErr.contains("error_message", ignoreCase = true) ||
+            firstErr.contains("sent_at", ignoreCase = true) ||
+            firstErr.contains("sim_info", ignoreCase = true)
+        if (!canTryMinimal) {
+            return@withContext Result.failure(firstAttempt.exceptionOrNull()!!)
         }
         val minimalAttempt = patchRow(
             config = config,
@@ -412,7 +569,32 @@ class SupabaseClient(
             onlyWhenPending = false,
             payload = mapOf(config.statusColumn to remoteStatus)
         )
-        minimalAttempt.map { Unit }
+        if (minimalAttempt.isFailure) {
+            return@withContext Result.failure(minimalAttempt.exceptionOrNull()!!)
+        }
+        if (minimalAttempt.getOrDefault(false)) {
+            Result.success(Unit)
+        } else {
+            Result.failure(
+                IllegalStateException(
+                    "لم يتم تحديث حالة الطلب ($remoteId) في «${config.tableName}» (أعاد Supabase 0 صفوف): تحقق من صلاحية UPDATE في سياسة RLS."
+                )
+            )
+        }
+    }
+
+    private fun shouldFallbackFromEdgeToRest(error: Throwable?): Boolean {
+        val msg = error?.message.orEmpty()
+        return msg.contains("(404)") ||
+            msg.contains("غير منشورة بعد", ignoreCase = true) ||
+            msg.contains("UNKNOWN_ACTION", ignoreCase = true) ||
+            msg.contains("Unsupported action", ignoreCase = true)
+    }
+
+    private fun isMissingColumnError(message: String, columnName: String): Boolean {
+        return message.contains(columnName, ignoreCase = true) ||
+            message.contains("PGRST204", ignoreCase = true) ||
+            message.contains("42703", ignoreCase = true)
     }
 
     private fun patchRow(
@@ -420,7 +602,8 @@ class SupabaseClient(
         apiKey: String,
         remoteId: String,
         onlyWhenPending: Boolean,
-        payload: Map<String, Any?>
+        payload: Map<String, Any?>,
+        expectedPendingStatus: String = "pending"
     ): Result<Boolean> {
         val baseUrl = config.supabaseUrl.trim().trimEnd('/').toHttpUrlOrNull()
             ?: return Result.failure(IllegalArgumentException("رابط Supabase غير صالح"))
@@ -432,7 +615,7 @@ class SupabaseClient(
             .addQueryParameter("id", "eq.$remoteId")
 
         if (onlyWhenPending) {
-            urlBuilder.addQueryParameter(config.statusColumn, "eq.pending")
+            urlBuilder.addQueryParameter(config.statusColumn, "eq.$expectedPendingStatus")
         }
 
         val json = mapAdapter.toJson(payload)

@@ -15,6 +15,7 @@ import com.example.data.remote.SupabaseClient
 import com.example.sms.AndroidSmsDispatcher
 import com.example.sms.OtpGatewayEngine
 import com.example.sms.SimCardManager
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -25,6 +26,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -247,5 +249,240 @@ class OtpGatewayEngineRobolectricTest {
             GatewayConfig(supabaseUrl = "https://127.0.0.1")
         )
         assertNotNull(localError)
+    }
+
+    @Test
+    fun `reportStatus returning HTTP 200 empty array does not falsely mark syncedToSupabase`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 10,
+            maxRetries = 3,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        val okHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val body = when {
+                req.method == "GET" && url.contains("status=eq.pending") ->
+                    """[{"id":"rls-1","phone":"771234567","otp_code":"998877","status":"pending"}]"""
+                req.method == "PATCH" && url.contains("status=eq.pending") ->
+                    """[{"id":"rls-1","status":"processing"}]"""
+                // Simulate RLS silently filtering UPDATE -> HTTP 200 with []
+                req.method == "PATCH" -> "[]"
+                else -> "[]"
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+
+        val testEngine = OtpGatewayEngine(
+            dao = db.otpMessageDao(),
+            preferences = prefs,
+            secretStorage = FakeSecretStorage("valid-test-key"),
+            supabaseClient = SupabaseClient(okHttp),
+            smsDispatcher = AndroidSmsDispatcher(context),
+            simCardManager = SimCardManager(context),
+            clock = { fakeClock.get() }
+        )
+
+        val cycle1 = testEngine.runCycle()
+        assertEquals(1, cycle1.fetchedCount)
+        assertEquals(1, cycle1.dispatchedCount)
+
+        testEngine.handleSentBroadcast("remote-rls-1", Activity.RESULT_OK, -1, true)
+        val afterBroadcast = db.otpMessageDao().getByRemoteId("rls-1")!!
+        assertEquals(OtpStatus.SENT, afterBroadcast.status)
+        assertFalse("Must NOT mark synced when Supabase updates 0 rows", afterBroadcast.syncedToSupabase)
+
+        val cycle2 = testEngine.runCycle()
+        assertNotNull(cycle2.error)
+        assertTrue(cycle2.error!!.contains("0 صفوف"))
+        assertNotNull(prefs.configFlow.first().lastSyncError)
+    }
+
+    @Test
+    fun `claimRequest error is surfaced in CycleSummary and lastSyncError instead of swallowed`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 10,
+            maxRetries = 3,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        val okHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val (code, body) = when {
+                req.method == "GET" && url.contains("status=eq.pending") ->
+                    200 to """[{"id":"deny-1","phone":"771234567","otp_code":"112233","status":"pending"}]"""
+                req.method == "PATCH" ->
+                    403 to """{"code":"42501","message":"permission denied for table otp_requests"}"""
+                else -> 200 to "[]"
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message("Resp")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+
+        val testEngine = OtpGatewayEngine(
+            dao = db.otpMessageDao(),
+            preferences = prefs,
+            secretStorage = FakeSecretStorage("valid-test-key"),
+            supabaseClient = SupabaseClient(okHttp),
+            smsDispatcher = AndroidSmsDispatcher(context),
+            simCardManager = SimCardManager(context),
+            clock = { fakeClock.get() }
+        )
+
+        val cycle = testEngine.runCycle()
+        assertEquals(0, cycle.fetchedCount)
+        assertNotNull("claim error must be surfaced", cycle.error)
+        assertTrue(cycle.error!!.contains("42501"))
+        assertTrue(prefs.configFlow.first().lastSyncError!!.contains("42501"))
+    }
+
+    @Test
+    fun `otp pipeline falls back cleanly to direct REST when get-subscribers returns 404 or UNKNOWN_ACTION`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 10,
+            maxRetries = 3,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        var pending = true
+        val okHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val (code, body) = when {
+                url.contains("/functions/v1/get-subscribers") ->
+                    404 to """{"code":"NOT_FOUND","message":"Function not found"}"""
+                req.method == "GET" && url.contains("/rest/v1/otp_requests") && url.contains("status=eq.pending") ->
+                    200 to if (pending) """[{"id":"fb-1","phone":"771234567","otp_code":"445566","status":"pending"}]""" else "[]"
+                req.method == "PATCH" && url.contains("/rest/v1/otp_requests") && url.contains("status=eq.pending") -> {
+                    pending = false
+                    200 to """[{"id":"fb-1","status":"processing"}]"""
+                }
+                req.method == "PATCH" && url.contains("/rest/v1/otp_requests") ->
+                    200 to """[{"id":"fb-1","status":"sent"}]"""
+                else -> 200 to "[]"
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message("Resp")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+
+        val testEngine = OtpGatewayEngine(
+            dao = db.otpMessageDao(),
+            preferences = prefs,
+            secretStorage = FakeSecretStorage(key = "valid-test-key", fnToken = "gateway-token-1234567890"),
+            supabaseClient = SupabaseClient(okHttp),
+            smsDispatcher = AndroidSmsDispatcher(context),
+            simCardManager = SimCardManager(context),
+            clock = { fakeClock.get() }
+        )
+
+        val cycle = testEngine.runCycle()
+        assertEquals("expected fallback fetch to succeed: ${cycle.error}", 1, cycle.fetchedCount)
+        assertEquals(1, cycle.dispatchedCount)
+
+        testEngine.handleSentBroadcast("remote-fb-1", Activity.RESULT_OK, -1, true)
+        val saved = db.otpMessageDao().getByRemoteId("fb-1")!!
+        assertEquals(OtpStatus.SENT, saved.status)
+        assertTrue(saved.syncedToSupabase)
+    }
+
+    @Test
+    fun `otp pipeline handles uppercase PENDING and missing created_at or gateway_id columns`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 10,
+            maxRetries = 3,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        var claimedUpper = false
+        val okHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val buf = Buffer()
+            req.body?.writeTo(buf)
+            val bodyStr = buf.readUtf8()
+            val (code, body) = when {
+                req.method == "GET" && url.contains("order=created_at.asc") ->
+                    400 to """{"code":"42703","message":"column otp_requests.created_at does not exist"}"""
+                req.method == "GET" && url.contains("status=eq.pending") ->
+                    200 to "[]"
+                req.method == "GET" && url.contains("status=eq.PENDING") ->
+                    200 to if (!claimedUpper) """[{"id":"up-1","phone":"771234567","otp_code":"334455","status":"PENDING"}]""" else "[]"
+                req.method == "PATCH" && url.contains("status=eq.PENDING") && bodyStr.contains("gateway_id") ->
+                    400 to """{"code":"42703","message":"column otp_requests.gateway_id does not exist"}"""
+                req.method == "PATCH" && url.contains("status=eq.PENDING") -> {
+                    claimedUpper = true
+                    200 to """[{"id":"up-1","status":"processing"}]"""
+                }
+                else -> 200 to """[{"id":"up-1"}]"""
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message("Resp")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+
+        val testEngine = OtpGatewayEngine(
+            dao = db.otpMessageDao(),
+            preferences = prefs,
+            secretStorage = FakeSecretStorage("valid-test-key"),
+            supabaseClient = SupabaseClient(okHttp),
+            smsDispatcher = AndroidSmsDispatcher(context),
+            simCardManager = SimCardManager(context),
+            clock = { fakeClock.get() }
+        )
+
+        val cycle = testEngine.runCycle()
+        assertEquals("error=${cycle.error}", 1, cycle.fetchedCount)
+        assertEquals(1, cycle.dispatchedCount)
+        assertTrue(claimedUpper)
     }
 }

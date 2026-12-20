@@ -96,10 +96,15 @@ class OtpGatewayEngine(
                 }
             } else {
                 // 2. Push any unsynced local outcomes to their respective Supabase queues
-                syncedBack = syncUnsyncedStatuses(config, apiKey, gatewayToken, rewardToken, deviceId)
+                val syncResult = syncUnsyncedStatusesWithError(config, apiKey, gatewayToken, rewardToken, deviceId)
+                syncedBack = syncResult.first
+                var otpSyncError: String? = syncResult.second
 
-                // 3. Pull pending OTP requests from otp_requests (unchanged OTP flow)
-                if (config.supabaseUrl.isNotBlank() && apiKey.isNotBlank()) {
+                // 3. Pull pending OTP requests from otp_requests
+                if (config.supabaseUrl.isBlank() || apiKey.isBlank()) {
+                    fetchError = "إعدادات اتصال Supabase (الرابط أو مفتاح anon) غير مكتملة"
+                    preferences.recordSyncResult(now, fetchError)
+                } else {
                     val remoteResult = supabaseClient.fetchPendingRequests(
                         config = config,
                         apiKey = apiKey,
@@ -107,26 +112,37 @@ class OtpGatewayEngine(
                     )
                     if (remoteResult.isSuccess) {
                         val requests = remoteResult.getOrNull().orEmpty()
+                        var claimError: String? = null
                         for (req in requests) {
                             val existing = dao.getByRemoteId(req.remoteId)
                             if (existing != null) continue
 
-                            val claimed = supabaseClient.claimRequest(
+                            val claimRes = supabaseClient.claimRequest(
                                 config = config,
                                 apiKey = apiKey,
                                 remoteId = req.remoteId,
                                 deviceId = deviceId,
-                                gatewayToken = gatewayToken
-                            ).getOrDefault(false)
+                                gatewayToken = gatewayToken,
+                                expectedPendingStatus = req.rawStatus
+                            )
+                            if (claimRes.isFailure) {
+                                claimError = claimRes.exceptionOrNull()?.message
+                                    ?: "تعذر حجز طلب التحقق (${req.remoteId}) في ${config.tableName}"
+                                continue
+                            }
 
-                            if (!claimed) continue
+                            if (!claimRes.getOrDefault(false)) continue
 
                             fetched++
                             enqueueRemoteRequest(req, config, now)
                         }
-                        preferences.recordSyncResult(now, null)
+                        val cycleErr = claimError ?: otpSyncError
+                        if (cycleErr != null && fetchError == null) {
+                            fetchError = cycleErr
+                        }
+                        preferences.recordSyncResult(now, cycleErr)
                     } else {
-                        fetchError = remoteResult.exceptionOrNull()?.message
+                        fetchError = remoteResult.exceptionOrNull()?.message ?: otpSyncError
                         preferences.recordSyncResult(now, fetchError)
                     }
                 }
@@ -216,10 +232,16 @@ class OtpGatewayEngine(
             val dispatched = processDueQueue(config, now, readiness)
 
             // 5. Sync again if online and any immediate validation/authorization errors occurred
-            val extraSynced = if (readiness.isOnline) {
-                syncUnsyncedStatuses(config, apiKey, gatewayToken, rewardToken, deviceId)
+            val extraSyncResult = if (readiness.isOnline) {
+                syncUnsyncedStatusesWithError(config, apiKey, gatewayToken, rewardToken, deviceId)
             } else {
-                0
+                0 to null
+            }
+            val extraSynced = extraSyncResult.first
+            val extraSyncError = extraSyncResult.second
+            if (extraSyncError != null && fetchError == null) {
+                fetchError = extraSyncError
+                preferences.recordSyncResult(now, extraSyncError)
             }
 
             CycleSummary(
@@ -1084,9 +1106,20 @@ class OtpGatewayEngine(
         rewardToken: String = "",
         deviceId: String = ""
     ): Int {
-        if (config.supabaseUrl.isBlank() || apiKey.isBlank()) return 0
+        return syncUnsyncedStatusesWithError(config, apiKey, gatewayToken, rewardToken, deviceId).first
+    }
+
+    private suspend fun syncUnsyncedStatusesWithError(
+        config: GatewayConfig,
+        apiKey: String,
+        gatewayToken: String = "",
+        rewardToken: String = "",
+        deviceId: String = ""
+    ): Pair<Int, String?> {
+        if (config.supabaseUrl.isBlank() || apiKey.isBlank()) return 0 to null
         val unsynced = dao.getUnsyncedStatusMessages()
         var synced = 0
+        var lastOtpError: String? = null
         for (item in unsynced) {
             val remoteId = item.remoteId ?: continue
             val sentIso = item.sentAt?.let { formatIso8601(it) }
@@ -1122,7 +1155,7 @@ class OtpGatewayEngine(
                 continue
             }
 
-            // Default: existing otp_requests flow (100% preserved)
+            // Default: otp_requests flow (now surfaces update failures instead of swallowing them)
             val remoteStatus = when (item.status) {
                 OtpStatus.SENT -> "sent"
                 OtpStatus.FAILED -> "failed"
@@ -1143,9 +1176,12 @@ class OtpGatewayEngine(
             if (result.isSuccess) {
                 dao.update(item.copy(syncedToSupabase = true))
                 synced++
+            } else {
+                lastOtpError = result.exceptionOrNull()?.message
+                    ?: "تعذر تحديث حالة الطلب ($remoteId) في ${config.tableName}"
             }
         }
-        return synced
+        return synced to lastOtpError
     }
 
     companion object {

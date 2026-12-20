@@ -350,7 +350,12 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                 statusColumn = statusColumn.trim().ifBlank { "status" }
             )
 
-            val result = supabaseClient.testConnection(tempConfig, effectiveKey)
+            val effectiveGatewayToken = secretStorage.getGatewayFunctionToken()
+            val result = supabaseClient.testConnection(
+                config = tempConfig,
+                apiKey = effectiveKey,
+                gatewayToken = effectiveGatewayToken
+            )
             _isTestingConnection.value = false
             if (result.isSuccess) {
                 _connectionTestSuccess.value = true
