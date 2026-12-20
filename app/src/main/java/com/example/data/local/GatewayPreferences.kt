@@ -34,6 +34,8 @@ data class GatewayConfig(
     val deviceId: String = "",
     val lastSyncAt: Long = 0L,
     val lastSyncError: String? = null,
+    val lastSyncWarning: String? = null,
+    val lastOtpChannel: String? = null,
     // Subscribers read-only mapping for «حساب العامل الذكي» actual 3 tables
     val profilesTableName: String = DEFAULT_PROFILES_TABLE,
     val subscriptionsTableName: String = DEFAULT_SUBSCRIPTIONS_TABLE,
@@ -47,6 +49,7 @@ data class GatewayConfig(
     val subOptOutColumn: String = DEFAULT_OPT_OUT_COLUMN,
     val renewalTemplate: String = DEFAULT_RENEWAL_TEMPLATE,
     val edgeFunctionName: String = DEFAULT_EDGE_FUNCTION_NAME,
+    val otpFunctionName: String = DEFAULT_OTP_FUNCTION_NAME,
     val useEdgeFunctionForSubscribers: Boolean = true,
     // Independent reward SMS queue (public.reward_sms_requests via reward-sms-gateway)
     val rewardGatewayEnabled: Boolean = false,
@@ -64,6 +67,7 @@ data class GatewayConfig(
         const val DEFAULT_STATUS_COLUMN = "status"
         const val DEFAULT_OPT_OUT_COLUMN = "marketing_opt_out"
         const val DEFAULT_EDGE_FUNCTION_NAME = "get-subscribers"
+        const val DEFAULT_OTP_FUNCTION_NAME = "otp-sms-gateway"
         const val DEFAULT_REWARD_FUNCTION_NAME = "reward-sms-gateway"
         const val DEFAULT_RENEWAL_TEMPLATE =
             "مرحبًا بك 🌟\nنود إشعارك بأن باقتك الحالية في تطبيق حساب العامل الذكي قاربت على الانتهاء.\nيرجى تجديد باقتك قبل انتهاء صلاحيتها لضمان استمرار الاستفادة من خدمات التطبيق دون انقطاع.\nشكرًا لثقتك بنا ❤️"
@@ -88,6 +92,8 @@ class GatewayPreferences(private val context: Context) {
         val DEVICE_ID = stringPreferencesKey("device_id")
         val LAST_SYNC_AT = longPreferencesKey("last_sync_at")
         val LAST_SYNC_ERROR = stringPreferencesKey("last_sync_error")
+        val LAST_SYNC_WARNING = stringPreferencesKey("last_sync_warning")
+        val LAST_OTP_CHANNEL = stringPreferencesKey("last_otp_channel")
 
         val PROFILES_TABLE = stringPreferencesKey("profiles_table")
         val SUBSCRIPTIONS_TABLE = stringPreferencesKey("subscriptions_table")
@@ -101,6 +107,7 @@ class GatewayPreferences(private val context: Context) {
         val SUB_OPTOUT_COL = stringPreferencesKey("sub_optout_col")
         val RENEWAL_TEMPLATE = stringPreferencesKey("renewal_template")
         val EDGE_FUNCTION_NAME = stringPreferencesKey("edge_function_name")
+        val OTP_FUNCTION_NAME = stringPreferencesKey("otp_function_name")
         val USE_EDGE_FUNCTION = booleanPreferencesKey("use_edge_function_for_subscribers")
         val REWARD_GATEWAY_ENABLED = booleanPreferencesKey("reward_gateway_enabled")
         val REWARD_FUNCTION_NAME = stringPreferencesKey("reward_function_name")
@@ -176,6 +183,8 @@ class GatewayPreferences(private val context: Context) {
             deviceId = prefs[Keys.DEVICE_ID].orEmpty(),
             lastSyncAt = prefs[Keys.LAST_SYNC_AT] ?: 0L,
             lastSyncError = prefs[Keys.LAST_SYNC_ERROR],
+            lastSyncWarning = prefs[Keys.LAST_SYNC_WARNING],
+            lastOtpChannel = prefs[Keys.LAST_OTP_CHANNEL],
             profilesTableName = migratedProfiles,
             subscriptionsTableName = migratedSubscriptions,
             plansTableName = migratedPlans,
@@ -195,6 +204,9 @@ class GatewayPreferences(private val context: Context) {
             edgeFunctionName = prefs[Keys.EDGE_FUNCTION_NAME]?.trim()?.ifBlank {
                 GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME
             } ?: GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME,
+            otpFunctionName = prefs[Keys.OTP_FUNCTION_NAME]?.trim()?.ifBlank {
+                GatewayConfig.DEFAULT_OTP_FUNCTION_NAME
+            } ?: GatewayConfig.DEFAULT_OTP_FUNCTION_NAME,
             useEdgeFunctionForSubscribers = prefs[Keys.USE_EDGE_FUNCTION] ?: true,
             rewardGatewayEnabled = prefs[Keys.REWARD_GATEWAY_ENABLED] ?: false,
             rewardFunctionName = prefs[Keys.REWARD_FUNCTION_NAME]?.trim()?.ifBlank {
@@ -302,13 +314,26 @@ class GatewayPreferences(private val context: Context) {
         }
     }
 
-    suspend fun recordSyncResult(timestamp: Long, error: String?) {
+    suspend fun recordSyncResult(
+        timestamp: Long,
+        error: String?,
+        warning: String? = null,
+        otpChannel: String? = null
+    ) {
         context.gatewayDataStore.edit { prefs ->
             prefs[Keys.LAST_SYNC_AT] = timestamp
             if (error.isNullOrBlank()) {
                 prefs.remove(Keys.LAST_SYNC_ERROR)
             } else {
                 prefs[Keys.LAST_SYNC_ERROR] = error
+            }
+            if (warning.isNullOrBlank()) {
+                prefs.remove(Keys.LAST_SYNC_WARNING)
+            } else {
+                prefs[Keys.LAST_SYNC_WARNING] = warning
+            }
+            if (!otpChannel.isNullOrBlank()) {
+                prefs[Keys.LAST_OTP_CHANNEL] = otpChannel
             }
         }
     }

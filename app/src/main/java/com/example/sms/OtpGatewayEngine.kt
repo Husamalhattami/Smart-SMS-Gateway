@@ -40,7 +40,13 @@ data class CycleSummary(
     val fetchedCount: Int = 0,
     val dispatchedCount: Int = 0,
     val syncedStatusesCount: Int = 0,
-    val error: String? = null
+    val error: String? = null,
+    val warning: String? = null,
+    val skippedClaimCount: Int = 0,
+    val alreadyProcessedCount: Int = 0,
+    val droppedMalformedCount: Int = 0,
+    val usedDirectAnonRest: Boolean = false,
+    val otpChannel: String? = null
 )
 
 data class CampaignDispatchSummary(
@@ -87,7 +93,13 @@ class OtpGatewayEngine(
 
             var syncedBack = 0
             var fetched = 0
+            var skippedClaims = 0
+            var alreadyProcessed = 0
+            var droppedMalformed = 0
+            var usedDirectAnonRest = false
+            var otpChannel: String? = null
             var fetchError: String? = null
+            var fetchWarning: String? = null
 
             if (!readiness.isOnline) {
                 fetchError = readiness.offlineReasonArabic
@@ -98,24 +110,33 @@ class OtpGatewayEngine(
                 // 2. Push any unsynced local outcomes to their respective Supabase queues
                 val syncResult = syncUnsyncedStatusesWithError(config, apiKey, gatewayToken, rewardToken, deviceId)
                 syncedBack = syncResult.first
-                var otpSyncError: String? = syncResult.second
+                val otpSyncError: String? = syncResult.second
 
                 // 3. Pull pending OTP requests from otp_requests
                 if (config.supabaseUrl.isBlank() || apiKey.isBlank()) {
                     fetchError = "إعدادات اتصال Supabase (الرابط أو مفتاح anon) غير مكتملة"
                     preferences.recordSyncResult(now, fetchError)
                 } else {
-                    val remoteResult = supabaseClient.fetchPendingRequests(
+                    val remoteResult = supabaseClient.fetchPendingRequestsWithMeta(
                         config = config,
                         apiKey = apiKey,
                         gatewayToken = gatewayToken
                     )
                     if (remoteResult.isSuccess) {
-                        val requests = remoteResult.getOrNull().orEmpty()
+                        val meta = remoteResult.getOrThrow()
+                        val requests = meta.requests
+                        otpChannel = meta.channel
+                        usedDirectAnonRest = meta.usedDirectAnonRest
+                        droppedMalformed = meta.droppedMalformedCount
+                        fetchWarning = meta.warning
+
                         var claimError: String? = null
                         for (req in requests) {
                             val existing = dao.getByRemoteId(req.remoteId)
-                            if (existing != null) continue
+                            if (existing != null) {
+                                alreadyProcessed++
+                                continue
+                            }
 
                             val claimRes = supabaseClient.claimRequest(
                                 config = config,
@@ -131,16 +152,30 @@ class OtpGatewayEngine(
                                 continue
                             }
 
-                            if (!claimRes.getOrDefault(false)) continue
+                            if (!claimRes.getOrDefault(false)) {
+                                skippedClaims++
+                                continue
+                            }
 
                             fetched++
                             enqueueRemoteRequest(req, config, now)
                         }
+
+                        // Surface silent claim returning HTTP 200 [] (0 rows updated — e.g. RLS blocking UPDATE or status mismatch)
+                        if (claimError == null && fetched == 0 && skippedClaims > 0) {
+                            claimError = "تم العثور على $skippedClaims طلب معلق في «${config.tableName}» لكن تعذر حجزه (أعاد الخادم 0 صفوف محدّثة): تحقق من صلاحية UPDATE أو دالة ${config.otpFunctionName} أو أن الطلب لم يُحجز من جهاز آخر."
+                        }
+
                         val cycleErr = claimError ?: otpSyncError
                         if (cycleErr != null && fetchError == null) {
                             fetchError = cycleErr
                         }
-                        preferences.recordSyncResult(now, cycleErr)
+                        preferences.recordSyncResult(
+                            timestamp = now,
+                            error = cycleErr,
+                            warning = fetchWarning,
+                            otpChannel = otpChannel
+                        )
                     } else {
                         fetchError = remoteResult.exceptionOrNull()?.message ?: otpSyncError
                         preferences.recordSyncResult(now, fetchError)
@@ -241,14 +276,20 @@ class OtpGatewayEngine(
             val extraSyncError = extraSyncResult.second
             if (extraSyncError != null && fetchError == null) {
                 fetchError = extraSyncError
-                preferences.recordSyncResult(now, extraSyncError)
+                preferences.recordSyncResult(now, extraSyncError, fetchWarning, otpChannel)
             }
 
             CycleSummary(
                 fetchedCount = fetched,
                 dispatchedCount = dispatched,
                 syncedStatusesCount = syncedBack + extraSynced,
-                error = fetchError
+                error = fetchError,
+                warning = fetchWarning,
+                skippedClaimCount = skippedClaims,
+                alreadyProcessedCount = alreadyProcessed,
+                droppedMalformedCount = droppedMalformed,
+                usedDirectAnonRest = usedDirectAnonRest,
+                otpChannel = otpChannel
             )
         } finally {
             _isSyncing.value = false

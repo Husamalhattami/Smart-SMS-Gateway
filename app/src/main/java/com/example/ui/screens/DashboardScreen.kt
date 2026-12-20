@@ -87,7 +87,9 @@ fun DashboardScreen(
                     onToggleGateway = onToggleGateway,
                     onSyncNow = onSyncNow,
                     readiness = state.readiness,
-                    isConfigured = state.config.supabaseUrl.isNotBlank() && state.hasStoredApiKey
+                    isConfigured = state.config.supabaseUrl.isNotBlank() && state.hasStoredApiKey,
+                    lastSyncWarning = state.config.lastSyncWarning,
+                    lastOtpChannel = state.config.lastOtpChannel
                 )
 
                 val readinessIssue = state.readiness.offlineReasonArabic

@@ -81,6 +81,9 @@ private class RewardMockSupabaseInterceptor : Interceptor {
         calls.add(RecordedHttpCall(method, url, tokenHeader, reqBody))
 
         val (code, body) = when {
+            useEdgeFunctionMode && url.contains("/functions/v1/otp-sms-gateway") -> {
+                404 to """{"code":"NOT_FOUND","message":"Function not found"}"""
+            }
             useEdgeFunctionMode && url.contains("/functions/v1/get-subscribers") -> {
                 when {
                     reqBody.contains("\"action\":\"fetch_pending_requests\"") -> {

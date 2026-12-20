@@ -273,6 +273,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                     summary.error != null -> summary.error
                     summary.fetchedCount > 0 || summary.dispatchedCount > 0 ->
                         "تم جلب ${summary.fetchedCount} طلب وإرسال ${summary.dispatchedCount} رسالة"
+                    !summary.warning.isNullOrBlank() -> summary.warning
                     else -> "اكتملت المزامنة: لا توجد طلبات معلقة حالياً"
                 }
                 _snackbarEvents.emit(msg)

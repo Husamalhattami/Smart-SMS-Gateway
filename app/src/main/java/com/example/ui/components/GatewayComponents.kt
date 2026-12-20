@@ -117,6 +117,8 @@ fun GatewayHeroBanner(
     onSyncNow: () -> Unit,
     readiness: DeviceReadinessState = DeviceReadinessState(),
     isConfigured: Boolean = true,
+    lastSyncWarning: String? = null,
+    lastOtpChannel: String? = null,
     modifier: Modifier = Modifier
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "pulse")
@@ -225,7 +227,14 @@ fun GatewayHeroBanner(
                     !isConfigured -> "بانتظار إعداد Supabase" to Color(0xFFCBD5E1)
                     !readiness.canDispatchSms -> "الهاتف غير جاهز للإرسال" to AmberWarning
                     !lastSyncError.isNullOrBlank() -> "خطأ في الاتصال بالخادم" to Color(0xFFFCA5A5)
+                    !lastSyncWarning.isNullOrBlank() -> "تحذير في قناة استقبال OTP" to AmberWarning
                     else -> "متصل وجاهز للإرسال" to EmeraldVibrant
+                }
+                val channelLabel = when (lastOtpChannel) {
+                    "otp-sms-gateway" -> "القناة: otp-sms-gateway"
+                    "get-subscribers" -> "القناة: get-subscribers"
+                    "rest_anon" -> "القناة: anon REST"
+                    else -> null
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -253,6 +262,21 @@ fun GatewayHeroBanner(
                             )
                         }
                     }
+                    if (channelLabel != null) {
+                        Surface(
+                            color = Color.White.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(50)
+                        ) {
+                            Text(
+                                text = channelLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.92f),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
 
                 if (lastSyncAt > 0L) {
@@ -260,16 +284,16 @@ fun GatewayHeroBanner(
                         SimpleDateFormat("hh:mm:ss a", Locale("ar")).format(Date(lastSyncAt))
                     }
                     Text(
-                        text = if (lastSyncError.isNullOrBlank()) {
-                            "آخر مزامنة ناجحة مع Supabase: $timeStr"
-                        } else {
-                            "آخر محاولة ($timeStr): $lastSyncError"
+                        text = when {
+                            !lastSyncError.isNullOrBlank() -> "آخر محاولة ($timeStr): $lastSyncError"
+                            !lastSyncWarning.isNullOrBlank() -> "آخر مزامنة ($timeStr) — $lastSyncWarning"
+                            else -> "آخر مزامنة ناجحة مع Supabase: $timeStr"
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (lastSyncError.isNullOrBlank()) {
-                            Color.White.copy(alpha = 0.85f)
-                        } else {
-                            Color(0xFFFDE68A)
+                        color = when {
+                            !lastSyncError.isNullOrBlank() -> Color(0xFFFCA5A5)
+                            !lastSyncWarning.isNullOrBlank() -> Color(0xFFFDE68A)
+                            else -> Color.White.copy(alpha = 0.85f)
                         }
                     )
                 } else {

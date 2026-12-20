@@ -340,6 +340,40 @@ fun SettingsScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
 
+                        val usingDedicatedOtpEdge = state.hasStoredGatewayToken && state.config.useEdgeFunctionForSubscribers
+                        Surface(
+                            color = (if (usingDedicatedOtpEdge) EmeraldVibrant else Color(0xFFD97706)).copy(alpha = 0.1f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                (if (usingDedicatedOtpEdge) EmeraldVibrant else Color(0xFFD97706)).copy(alpha = 0.35f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (usingDedicatedOtpEdge) Icons.Default.Lock else Icons.Default.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = if (usingDedicatedOtpEdge) EmeraldVibrant else Color(0xFFD97706),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = if (usingDedicatedOtpEdge) {
+                                        "قناة استقبال OTP: دالة «${state.config.otpFunctionName}» المحمية بـ SMS_GATEWAY_TOKEN (مع توافق تلقائي مع ${state.config.edgeFunctionName})."
+                                    } else {
+                                        "تنبيه: لم يُحفظ SMS_GATEWAY_TOKEN بعد — سيعتمد التطبيق على anon REST وقد يحجب RLS الصفوف بصمت (HTTP 200 []). انشر دالة ${state.config.otpFunctionName} وأدخل الرمز في قسم ربط Supabase أدناه."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()

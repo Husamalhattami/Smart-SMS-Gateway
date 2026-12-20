@@ -53,6 +53,16 @@ sealed class RemoteDispatchClaimResult {
     data class Error(val messageArabic: String) : RemoteDispatchClaimResult()
 }
 
+data class OtpFetchResult(
+    val requests: List<RemoteOtpRequest>,
+    val channel: String,
+    val usedDirectAnonRest: Boolean,
+    val droppedMalformedCount: Int = 0,
+    val unauthorizedPendingCount: Int = 0,
+    val untrustedSourceCount: Int = 0,
+    val warning: String? = null
+)
+
 class SupabaseClient(
     private val okHttpClient: OkHttpClient = defaultOkHttpClient()
 ) {
@@ -157,12 +167,51 @@ class SupabaseClient(
             val edgeNote = if (config.useEdgeFunctionForSubscribers && cleanToken.isNotBlank() &&
                 !SupabaseKeySecurity.isServiceRoleKey(cleanToken)
             ) {
-                val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
-                val edgeCheck = callEdgeFunction(
+                val otpFnName = config.otpFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_OTP_FUNCTION_NAME }
+                val legacyFnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
+
+                val dedicatedCheck = callEdgeFunction(
                     config = config,
                     anonApiKey = apiKey,
                     gatewayToken = cleanToken,
-                    fnName = fnName,
+                    fnName = otpFnName,
+                    payload = mapOf(
+                        "action" to "fetch_pending_otp",
+                        "tableName" to config.tableName,
+                        "statusCol" to config.statusColumn,
+                        "limit" to 5
+                    )
+                )
+                if (dedicatedCheck.isSuccess) {
+                    val json = dedicatedCheck.getOrThrow()
+                    @Suppress("UNCHECKED_CAST")
+                    val rows = (json["requests"] as? List<*>)
+                        ?.mapNotNull { it as? Map<String, Any?> }
+                        .orEmpty()
+                    val parsed = rows.mapNotNull { parseRemoteRequestRow(it, config) }
+                    val serverUnauth = (json["unauthorizedPendingCount"] as? Number)?.toInt() ?: 0
+                    val serverUntrusted = (json["untrustedSourceCount"] as? Number)?.toInt() ?: 0
+                    val extraDiag = buildServerAuthDiagnosticSummary(serverUnauth, serverUntrusted)
+                    val authWarning = buildAuthDiagnosticSummary(parsed)
+                    val dropped = rows.size - parsed.size
+                    val droppedNote = if (dropped > 0) "\nتنبيه: تم تخطي $dropped صف بدون معرّف (id) صالح." else ""
+                    return@withContext Result.success(
+                        "تم الاتصال بجدول «${config.tableName}» عبر الدالة المستقلة «$otpFnName» بنجاح (الطلبات المعلقة المصرح بها: ${parsed.size})$authWarning$extraDiag$droppedNote"
+                    )
+                }
+                val dedicatedErr = dedicatedCheck.exceptionOrNull()
+                if (!shouldFallbackFromEdgeToRest(dedicatedErr)) {
+                    return@withContext Result.failure(
+                        dedicatedErr ?: IllegalStateException("تعذر التحقق من مسار OTP عبر «$otpFnName»")
+                    )
+                }
+
+                // Fallback compatibility check against legacy get-subscribers Edge Function
+                val legacyCheck = callEdgeFunction(
+                    config = config,
+                    anonApiKey = apiKey,
+                    gatewayToken = cleanToken,
+                    fnName = legacyFnName,
                     payload = mapOf(
                         "action" to "fetch_pending_requests",
                         "tableName" to config.tableName,
@@ -170,24 +219,26 @@ class SupabaseClient(
                         "limit" to 5
                     )
                 )
-                if (edgeCheck.isSuccess) {
+                if (legacyCheck.isSuccess) {
                     @Suppress("UNCHECKED_CAST")
-                    val rows = (edgeCheck.getOrThrow()["requests"] as? List<*>)
+                    val rows = (legacyCheck.getOrThrow()["requests"] as? List<*>)
                         ?.mapNotNull { it as? Map<String, Any?> }
                         .orEmpty()
                     val parsed = rows.mapNotNull { parseRemoteRequestRow(it, config) }
                     val authWarning = buildAuthDiagnosticSummary(parsed)
                     return@withContext Result.success(
-                        "تم الاتصال بجدول «${config.tableName}» عبر دالة «$fnName» بنجاح (الطلبات المعلقة المرئية: ${rows.size})$authWarning"
+                        "تم الاتصال بجدول «${config.tableName}» عبر دالة «$legacyFnName» بنجاح (الطلبات المعلقة المرئية: ${parsed.size})$authWarning\nملاحظة: يوصى بنشر الدالة المستقلة «$otpFnName»."
                     )
                 }
-                val edgeErr = edgeCheck.exceptionOrNull()
+                val edgeErr = legacyCheck.exceptionOrNull()
                 if (!shouldFallbackFromEdgeToRest(edgeErr)) {
                     return@withContext Result.failure(
                         edgeErr ?: IllegalStateException("تعذر التحقق من مسار OTP عبر Edge Function")
                     )
                 }
-                " (تنبيه: دالة «$fnName» غير محدثة أو غير منشورة — تم التحويل تلقائياً لقراءة REST المباشرة)"
+                "\nتنبيه: دالة «$otpFnName» ودالة «$legacyFnName» غير منشورتين — تم الفحص عبر anon REST مباشرة."
+            } else if (config.useEdgeFunctionForSubscribers && cleanToken.isBlank()) {
+                "\nتنبيه: رمز SMS_GATEWAY_TOKEN غير محفوظ — تم الفحص عبر anon REST مباشرة."
             } else {
                 ""
             }
@@ -217,11 +268,16 @@ class SupabaseClient(
                     if (!response.isSuccessful) {
                         throw IllegalStateException(mapHttpError(response.code, errBody, config.tableName))
                     }
-                    val pendingCheck = fetchPendingViaRest(config, apiKey, 5)
-                    val pendingNote = pendingCheck.getOrNull()?.let { rows ->
-                        " — الطلبات المعلقة الجاهزة للقراءة: ${rows.size}${buildAuthDiagnosticSummary(rows)}"
+                    val pendingCheck = fetchPendingViaRestWithMeta(config, apiKey, 5)
+                    val pendingNote = pendingCheck.getOrNull()?.let { meta ->
+                        val rlsWarn = if (meta.requests.isEmpty()) {
+                            "\nتحذير RLS: أعاد الاستعلام بمفتاح anon عدداً (0) من الصفوف. إذا كانت لديك طلبات فعلية في «${config.tableName}» فغالباً سياسة RLS تحجب القراءة عن anon بصمت (HTTP 200 []). انشر دالة «${config.otpFunctionName}» واضبط SMS_GATEWAY_TOKEN بدلاً من فتح الجدول للقراءة العامة."
+                        } else {
+                            ""
+                        }
+                        " — الطلبات المعلقة الجاهزة للقراءة عبر anon REST: ${meta.requests.size}${buildAuthDiagnosticSummary(meta.requests)}$rlsWarn"
                     }.orEmpty()
-                    "تم الاتصال بـ Supabase والتحقق من جدول «${config.tableName}» بنجاح$pendingNote$edgeNote"
+                    "تم الوصول إلى خادم Supabase وجدول «${config.tableName}»$pendingNote$edgeNote"
                 }
             }.recoverCatching { throw mapNetworkException(it) }
         }
@@ -231,7 +287,19 @@ class SupabaseClient(
         apiKey: String,
         limit: Int = 20,
         gatewayToken: String = ""
-    ): Result<List<RemoteOtpRequest>> = withContext(Dispatchers.IO) {
+    ): Result<List<RemoteOtpRequest>> = fetchPendingRequestsWithMeta(
+        config = config,
+        apiKey = apiKey,
+        limit = limit,
+        gatewayToken = gatewayToken
+    ).map { it.requests }
+
+    suspend fun fetchPendingRequestsWithMeta(
+        config: GatewayConfig,
+        apiKey: String,
+        limit: Int = 20,
+        gatewayToken: String = ""
+    ): Result<OtpFetchResult> = withContext(Dispatchers.IO) {
         validateUrlAndIdentifier(config)?.let {
             return@withContext Result.failure(IllegalArgumentException(it))
         }
@@ -243,49 +311,111 @@ class SupabaseClient(
         }
 
         val cleanToken = gatewayToken.trim()
+        var fallbackNote: String? = null
         if (config.useEdgeFunctionForSubscribers && cleanToken.isNotBlank() && !SupabaseKeySecurity.isServiceRoleKey(cleanToken)) {
-            val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
-            val edgeResult = callEdgeFunction(
+            val otpFnName = config.otpFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_OTP_FUNCTION_NAME }
+            val dedicatedResult = callEdgeFunction(
                 config = config,
                 anonApiKey = apiKey,
                 gatewayToken = cleanToken,
-                fnName = fnName,
+                fnName = otpFnName,
+                payload = mapOf(
+                    "action" to "fetch_pending_otp",
+                    "tableName" to config.tableName,
+                    "statusCol" to config.statusColumn,
+                    "limit" to limit.coerceIn(1, 50)
+                )
+            )
+            if (dedicatedResult.isSuccess) {
+                val json = dedicatedResult.getOrThrow()
+                @Suppress("UNCHECKED_CAST")
+                val rows = (json["requests"] as? List<*>)
+                    ?.mapNotNull { it as? Map<String, Any?> }
+                    .orEmpty()
+                val parsed = rows.mapNotNull { parseRemoteRequestRow(it, config) }
+                val dropped = rows.size - parsed.size
+                val serverUnauth = (json["unauthorizedPendingCount"] as? Number)?.toInt() ?: 0
+                val serverUntrusted = (json["untrustedSourceCount"] as? Number)?.toInt() ?: 0
+                val warnParts = buildList {
+                    if (dropped > 0) add("تم تخطي $dropped صف بدون معرّف id صالح")
+                    if (serverUnauth > 0) add("يوجد $serverUnauth طلب معلق غير مصرح به (is_authorized=false أو null)")
+                    if (serverUntrusted > 0) add("يوجد $serverUntrusted طلب معلق من مصدر غير معتمد")
+                }
+                return@withContext Result.success(
+                    OtpFetchResult(
+                        requests = parsed,
+                        channel = otpFnName,
+                        usedDirectAnonRest = false,
+                        droppedMalformedCount = dropped,
+                        unauthorizedPendingCount = serverUnauth,
+                        untrustedSourceCount = serverUntrusted,
+                        warning = warnParts.joinToString(" | ").ifBlank { null }
+                    )
+                )
+            }
+            if (!shouldFallbackFromEdgeToRest(dedicatedResult.exceptionOrNull())) {
+                return@withContext Result.failure(dedicatedResult.exceptionOrNull()!!)
+            }
+
+            // Backwards-compatible fallback to legacy get-subscribers Edge Function if otp-sms-gateway is not yet deployed
+            val legacyFnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
+            val legacyResult = callEdgeFunction(
+                config = config,
+                anonApiKey = apiKey,
+                gatewayToken = cleanToken,
+                fnName = legacyFnName,
                 payload = mapOf(
                     "action" to "fetch_pending_requests",
                     "tableName" to config.tableName,
                     "statusCol" to config.statusColumn,
                     "limit" to limit.coerceIn(1, 50)
                 )
-            ).map { json ->
+            )
+            if (legacyResult.isSuccess) {
                 @Suppress("UNCHECKED_CAST")
-                val rows = (json["requests"] as? List<*>)
+                val rows = (legacyResult.getOrThrow()["requests"] as? List<*>)
                     ?.mapNotNull { it as? Map<String, Any?> }
                     .orEmpty()
-                rows.mapNotNull { parseRemoteRequestRow(it, config) }
-            }
-            if (edgeResult.isSuccess) {
-                return@withContext edgeResult
-            }
-            if (!shouldFallbackFromEdgeToRest(edgeResult.exceptionOrNull())) {
-                return@withContext edgeResult
-            }
-            // Fallback cleanly to direct REST if get-subscribers is not deployed (404) or lacks OTP actions (UNKNOWN_ACTION)
-            val restFallback = fetchPendingViaRest(config, apiKey, limit)
-            return@withContext restFallback.recoverCatching { restErr ->
-                throw IllegalStateException(
-                    "${restErr.message}\n(ملاحظة: تعذر أيضاً استخدام دالة «$fnName»)"
+                val parsed = rows.mapNotNull { parseRemoteRequestRow(it, config) }
+                val dropped = rows.size - parsed.size
+                return@withContext Result.success(
+                    OtpFetchResult(
+                        requests = parsed,
+                        channel = legacyFnName,
+                        usedDirectAnonRest = false,
+                        droppedMalformedCount = dropped,
+                        warning = if (dropped > 0) "تم تخطي $dropped صف بدون معرّف id صالح" else null
+                    )
                 )
             }
+            if (!shouldFallbackFromEdgeToRest(legacyResult.exceptionOrNull())) {
+                return@withContext Result.failure(legacyResult.exceptionOrNull()!!)
+            }
+            fallbackNote = "دالتا «$otpFnName» و«$legacyFnName» غير منشورتين (404) — تم الرجوع لقراءة anon REST."
+        } else if (config.useEdgeFunctionForSubscribers && cleanToken.isBlank()) {
+            fallbackNote = "لم يُضبط رمز SMS_GATEWAY_TOKEN — تُستخدم قراءة anon REST المباشرة."
         }
 
-        fetchPendingViaRest(config, apiKey, limit)
+        val restFallback = fetchPendingViaRestWithMeta(config, apiKey, limit)
+        restFallback.map { meta ->
+            val warnParts = buildList {
+                if (meta.droppedMalformedCount > 0) {
+                    add("تم تخطي ${meta.droppedMalformedCount} صف بدون معرّف id صالح")
+                }
+                if (meta.requests.isEmpty()) {
+                    add("لا توجد صفوف مرئية عبر anon REST (قد يكون RLS يحجب القراءة بـ HTTP 200 [])")
+                    fallbackNote?.let { add(it) }
+                }
+            }
+            meta.copy(warning = warnParts.joinToString(" — ").ifBlank { null })
+        }
     }
 
-    private fun fetchPendingViaRest(
+    private fun fetchPendingViaRestWithMeta(
         config: GatewayConfig,
         apiKey: String,
         limit: Int
-    ): Result<List<RemoteOtpRequest>> {
+    ): Result<OtpFetchResult> {
         val lowerAttempt = queryPendingRowsRest(
             config = config,
             apiKey = apiKey,
@@ -311,8 +441,8 @@ class SupabaseClient(
         }
 
         if (firstRows.isFailure) return firstRows
-        val found = firstRows.getOrDefault(emptyList())
-        if (found.isNotEmpty()) return Result.success(found)
+        val found = firstRows.getOrThrow()
+        if (found.requests.isNotEmpty() || found.droppedMalformedCount > 0) return Result.success(found)
 
         // Secondary check for uppercase 'PENDING' rows inserted by hooks with different casing
         val upperAttempt = queryPendingRowsRest(
@@ -322,7 +452,7 @@ class SupabaseClient(
             limit = limit,
             orderByCreatedAt = false
         )
-        return if (upperAttempt.isSuccess) upperAttempt else Result.success(emptyList())
+        return if (upperAttempt.isSuccess) upperAttempt else Result.success(found)
     }
 
     private fun queryPendingRowsRest(
@@ -331,7 +461,7 @@ class SupabaseClient(
         statusValue: String,
         limit: Int,
         orderByCreatedAt: Boolean
-    ): Result<List<RemoteOtpRequest>> {
+    ): Result<OtpFetchResult> {
         val baseUrl = config.supabaseUrl.trim().trimEnd('/').toHttpUrlOrNull()
             ?: return Result.failure(IllegalArgumentException("رابط Supabase غير صالح"))
 
@@ -360,7 +490,13 @@ class SupabaseClient(
                     throw IllegalStateException(mapHttpError(response.code, bodyStr, config.tableName))
                 }
                 val rows = listAdapter.fromJson(bodyStr).orEmpty()
-                rows.mapNotNull { parseRemoteRequestRow(it, config) }
+                val parsed = rows.mapNotNull { parseRemoteRequestRow(it, config) }
+                OtpFetchResult(
+                    requests = parsed,
+                    channel = "rest_anon",
+                    usedDirectAnonRest = true,
+                    droppedMalformedCount = rows.size - parsed.size
+                )
             }
         }.recoverCatching { throw mapNetworkException(it) }
     }
@@ -393,19 +529,23 @@ class SupabaseClient(
         val rawSourceApp = listOf("source_app", "origin", "app_source")
             .firstNotNullOfOrNull { row[it]?.toString()?.let(::normalizeSourceApp) }
 
+        val hasExplicitAuthKey = row.containsKey("is_authorized") || row.containsKey("authorized")
         val explicitAuthFlag = row["is_authorized"] ?: row["authorized"]
         val rawAuthFlagStr = explicitAuthFlag?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        val authFlagOk = when (explicitAuthFlag) {
-            is Boolean -> explicitAuthFlag
-            is String -> {
+            ?: if (hasExplicitAuthKey && explicitAuthFlag == null) "null" else null
+        val authFlagOk = when {
+            !hasExplicitAuthKey -> true
+            explicitAuthFlag == null -> false
+            explicitAuthFlag is Boolean -> explicitAuthFlag
+            explicitAuthFlag is String -> {
                 val lowered = normalizeSourceApp(explicitAuthFlag)?.lowercase(Locale.ROOT).orEmpty()
                 when (lowered) {
-                    "false", "0", "f", "no", "off" -> false
+                    "false", "0", "f", "no", "off", "" -> false
                     else -> true
                 }
             }
-            is Number -> explicitAuthFlag.toInt() != 0
-            else -> true
+            explicitAuthFlag is Number -> explicitAuthFlag.toInt() != 0
+            else -> false
         }
         val sourceAllowed = rawSourceApp == null ||
             rawSourceApp.lowercase(Locale.ROOT) in ALLOWED_SOURCE_APPS
@@ -450,6 +590,17 @@ class SupabaseClient(
         }.joinToString(" | ").let { if (it.isNotEmpty()) "\n$it" else "" }
     }
 
+    private fun buildServerAuthDiagnosticSummary(unauthorizedCount: Int, untrustedCount: Int): String {
+        return buildList {
+            if (unauthorizedCount > 0) {
+                add("تنبيه: يوجد $unauthorizedCount طلب معلق محجوب لأن is_authorized=false أو null")
+            }
+            if (untrustedCount > 0) {
+                add("تنبيه: يوجد $untrustedCount طلب معلق محجوب بسبب مصدر غير معتمد")
+            }
+        }.joinToString(" | ").let { if (it.isNotEmpty()) "\n$it" else "" }
+    }
+
     suspend fun claimRequest(
         config: GatewayConfig,
         apiKey: String,
@@ -463,12 +614,32 @@ class SupabaseClient(
         if (config.useEdgeFunctionForSubscribers && cleanToken.isNotBlank() &&
             !SupabaseKeySecurity.isServiceRoleKey(apiKey) && !SupabaseKeySecurity.isServiceRoleKey(cleanToken)
         ) {
-            val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
+            val otpFnName = config.otpFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_OTP_FUNCTION_NAME }
+            val dedicatedClaim = callEdgeFunction(
+                config = config,
+                anonApiKey = apiKey,
+                gatewayToken = cleanToken,
+                fnName = otpFnName,
+                payload = mapOf(
+                    "action" to "claim_otp",
+                    "tableName" to config.tableName,
+                    "statusCol" to config.statusColumn,
+                    "remoteId" to remoteId,
+                    "gatewayId" to deviceId,
+                    "expectedStatus" to safePendingStatus
+                )
+            ).map { json -> json["claimed"] as? Boolean ?: false }
+
+            if (dedicatedClaim.isSuccess || !shouldFallbackFromEdgeToRest(dedicatedClaim.exceptionOrNull())) {
+                return@withContext dedicatedClaim
+            }
+
+            val legacyFnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
             val edgeClaim = callEdgeFunction(
                 config = config,
                 anonApiKey = apiKey,
                 gatewayToken = cleanToken,
-                fnName = fnName,
+                fnName = legacyFnName,
                 payload = mapOf(
                     "action" to "claim_request",
                     "tableName" to config.tableName,
@@ -528,12 +699,46 @@ class SupabaseClient(
         if (config.useEdgeFunctionForSubscribers && cleanToken.isNotBlank() &&
             !SupabaseKeySecurity.isServiceRoleKey(apiKey) && !SupabaseKeySecurity.isServiceRoleKey(cleanToken)
         ) {
-            val fnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
+            val otpFnName = config.otpFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_OTP_FUNCTION_NAME }
+            val dedicatedReport = callEdgeFunction(
+                config = config,
+                anonApiKey = apiKey,
+                gatewayToken = cleanToken,
+                fnName = otpFnName,
+                payload = buildMap {
+                    put("action", "report_otp_status")
+                    put("tableName", config.tableName)
+                    put("statusCol", config.statusColumn)
+                    put("remoteId", remoteId)
+                    put("remoteStatus", remoteStatus)
+                    put("retryCount", retryCount)
+                    put("errorMessage", errorMessage)
+                    if (sentAtIso != null) put("sentAtIso", sentAtIso)
+                    if (simLabel != null) put("simLabel", simLabel)
+                }
+            )
+            if (dedicatedReport.isSuccess) {
+                val updated = dedicatedReport.getOrThrow()["updated"] as? Boolean ?: true
+                return@withContext if (updated) {
+                    Result.success(Unit)
+                } else {
+                    Result.failure(
+                        IllegalStateException(
+                            "لم يتم تحديث حالة الطلب ($remoteId) إلى «$remoteStatus» في «${config.tableName}» عبر «$otpFnName» (0 صفوف متأثرة). تحقق من وجود الصف أو أنه لم يُرسل مسبقاً."
+                        )
+                    )
+                }
+            }
+            if (!shouldFallbackFromEdgeToRest(dedicatedReport.exceptionOrNull())) {
+                return@withContext Result.failure(dedicatedReport.exceptionOrNull()!!)
+            }
+
+            val legacyFnName = config.edgeFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME }
             val edgeReport = callEdgeFunction(
                 config = config,
                 anonApiKey = apiKey,
                 gatewayToken = cleanToken,
-                fnName = fnName,
+                fnName = legacyFnName,
                 payload = buildMap {
                     put("action", "report_status")
                     put("tableName", config.tableName)
@@ -1453,6 +1658,7 @@ class SupabaseClient(
             supabase login
             supabase link --project-ref <PROJECT_REF>
             supabase secrets set SMS_GATEWAY_TOKEN="<STRONG_RANDOM_TOKEN_MIN_16_CHARS>"
+            supabase functions deploy otp-sms-gateway --no-verify-jwt
             supabase functions deploy get-subscribers --no-verify-jwt
         """.trimIndent()
 
