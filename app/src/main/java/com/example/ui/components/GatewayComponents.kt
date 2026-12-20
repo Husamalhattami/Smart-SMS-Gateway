@@ -629,17 +629,33 @@ fun OtpMessageCard(
     var showCode by remember { mutableStateOf(false) }
     var showPhone by remember { mutableStateOf(false) }
 
-    val (statusLabel, statusColor) = when (message.status) {
-        OtpStatus.SENT -> "تم الإرسال" to EmeraldVibrant
-        OtpStatus.PENDING -> "معلقة" to AmberWarning
-        OtpStatus.SENDING -> "جاري الإرسال" to TealPrimary
-        OtpStatus.RETRY_WAIT -> "بانتظار إعادة المحاولة" to AmberWarning
-        OtpStatus.FAILED -> "فشلت" to CrimsonError
+    val statusPresentation = remember(message.status, message.deliveredAt, message.lastError) {
+        resolveSmsStatusPresentation(
+            status = message.status,
+            deliveredAt = message.deliveredAt,
+            lastError = message.lastError
+        )
+    }
+    val statusLabel = statusPresentation.labelArabic
+    val statusColor = when (statusPresentation.tone) {
+        SmsStatusTone.SUCCESS -> EmeraldVibrant
+        SmsStatusTone.ACTIVE -> TealPrimary
+        SmsStatusTone.WAITING -> AmberWarning
+        SmsStatusTone.ERROR -> CrimsonError
     }
 
     val animatedBadgeColor by animateColorAsState(targetValue = statusColor, label = "badge_color")
     val formattedDate = remember(message.createdAt) {
-        SimpleDateFormat("yyyy/MM/dd hh:mm a", Locale("ar")).format(Date(message.createdAt))
+        SimpleDateFormat("yyyy/MM/dd hh:mm:ss a", Locale("ar")).format(Date(message.createdAt))
+    }
+    val formattedSentAt = remember(message.sentAt) {
+        message.sentAt?.let { SimpleDateFormat("hh:mm:ss a", Locale("ar")).format(Date(it)) }
+    }
+    val formattedDeliveredAt = remember(message.deliveredAt) {
+        message.deliveredAt?.let { SimpleDateFormat("hh:mm:ss a", Locale("ar")).format(Date(it)) }
+    }
+    val normalizedDisplayBody = remember(message.messageBody) {
+        PhoneNumberNormalizer.normalizeMessageFormatting(message.messageBody)
     }
     val displayedPhone = remember(message.phoneNormalized, showPhone) {
         if (showPhone) message.phoneNormalized else PhoneNumberNormalizer.maskPhoneNumber(message.phoneNormalized)
@@ -802,11 +818,11 @@ fun OtpMessageCard(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = message.messageBody,
+                        text = normalizedDisplayBody,
                         modifier = Modifier.padding(10.dp),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 3,
+                        maxLines = 6,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -824,6 +840,8 @@ fun OtpMessageCard(
             ) {
                 val metaParts = buildList {
                     message.simLabel?.let { add(it) }
+                    if (formattedSentAt != null) add("إرسال: $formattedSentAt")
+                    if (formattedDeliveredAt != null) add("تسليم: $formattedDeliveredAt")
                     if (message.retryCount > 0) add("محاولات: ${message.retryCount}/${message.maxRetries}")
                     if (message.remoteId != null) {
                         add(if (message.syncedToSupabase) "متزامن مع Supabase" else "بانتظار مزامنة الحالة")
@@ -831,11 +849,11 @@ fun OtpMessageCard(
                 }.joinToString(" • ")
 
                 Text(
-                    text = metaParts.ifBlank { "جاهز للإرسال" },
+                    text = metaParts.ifBlank { "بانتظار التنفيذ عبر الشريحة" },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
 
@@ -873,8 +891,11 @@ fun OtpMessageCard(
             }
 
             if (!message.lastError.isNullOrBlank()) {
+                val isWaitingState = message.status == OtpStatus.PENDING || message.status == OtpStatus.RETRY_WAIT
+                val bannerColor = if (isWaitingState) AmberWarning else CrimsonError
                 Surface(
-                    color = CrimsonError.copy(alpha = 0.08f),
+                    color = bannerColor.copy(alpha = 0.09f),
+                    border = BorderStroke(1.dp, bannerColor.copy(alpha = 0.25f)),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -882,12 +903,67 @@ fun OtpMessageCard(
                         text = message.lastError,
                         modifier = Modifier.padding(10.dp),
                         style = MaterialTheme.typography.bodySmall,
-                        color = CrimsonError
+                        color = bannerColor
                     )
                 }
             }
         }
     }
+}
+
+enum class SmsStatusTone {
+    SUCCESS,
+    ACTIVE,
+    WAITING,
+    ERROR
+}
+
+data class SmsStatusPresentation(
+    val labelArabic: String,
+    val tone: SmsStatusTone
+)
+
+internal fun resolveSmsStatusPresentation(
+    status: OtpStatus,
+    deliveredAt: Long?,
+    lastError: String?
+): SmsStatusPresentation {
+    val waitingForNetwork = isNetworkWaitReason(lastError)
+    return when (status) {
+        OtpStatus.SENT -> if (deliveredAt != null) {
+            SmsStatusPresentation("تم التسليم إلى هاتف المستلم", SmsStatusTone.SUCCESS)
+        } else {
+            SmsStatusPresentation("تم تسليمها لشركة الاتصالات", SmsStatusTone.SUCCESS)
+        }
+        OtpStatus.SENDING -> SmsStatusPresentation("جارٍ الإرسال...", SmsStatusTone.ACTIVE)
+        OtpStatus.RETRY_WAIT -> if (waitingForNetwork) {
+            SmsStatusPresentation("انتظار الشبكة", SmsStatusTone.WAITING)
+        } else {
+            SmsStatusPresentation("إعادة محاولة الإرسال", SmsStatusTone.WAITING)
+        }
+        OtpStatus.PENDING -> if (waitingForNetwork) {
+            SmsStatusPresentation("انتظار الشبكة", SmsStatusTone.WAITING)
+        } else {
+            SmsStatusPresentation("استلام الطلب", SmsStatusTone.ACTIVE)
+        }
+        OtpStatus.FAILED -> SmsStatusPresentation("فشل الإرسال", SmsStatusTone.ERROR)
+    }
+}
+
+private fun isNetworkWaitReason(error: String?): Boolean {
+    if (error.isNullOrBlank()) return false
+    val markers = listOf(
+        "لا توجد تغطية",
+        "NO_SERVICE",
+        "RADIO_OFF",
+        "وضع الطيران",
+        "الشبكة",
+        "SIM",
+        "RIL_RADIO_NOT_AVAILABLE",
+        "NETWORK_ERR",
+        "NETWORK_ERROR"
+    )
+    return markers.any { error.contains(it, ignoreCase = true) }
 }
 
 @Composable

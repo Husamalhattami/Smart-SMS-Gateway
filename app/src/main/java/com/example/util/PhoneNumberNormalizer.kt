@@ -127,22 +127,41 @@ object PhoneNumberNormalizer {
         )
     }
 
+    fun normalizeMessageFormatting(raw: String): String {
+        if (raw.isEmpty()) return ""
+        return raw
+            .replace("\\r\\n", "\n")
+            .replace("\\n", "\n")
+            .replace("\\r", "\n")
+            .replace("\\t", " ")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace(Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]"), "")
+            .replace(Regex("[\\u200B-\\u200D\\uFEFF]"), "")
+            .lines()
+            .joinToString("\n") { it.trimEnd() }
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
+    }
+
     fun buildMessageBody(template: String, otpCode: String, customMessage: String? = null): String {
-        if (!customMessage.isNullOrBlank()) {
-            return if (customMessage.contains("{code}")) {
+        val raw = if (!customMessage.isNullOrBlank()) {
+            if (customMessage.contains("{code}")) {
                 customMessage.replace("{code}", otpCode)
             } else {
                 customMessage
             }
-        }
-        val effectiveTemplate = template.ifBlank {
-            "رمز التحقق الخاص بك في تطبيق حساب العامل الذكي هو: {code}"
-        }
-        return if (effectiveTemplate.contains("{code}")) {
-            effectiveTemplate.replace("{code}", otpCode)
         } else {
-            "$effectiveTemplate: $otpCode"
+            val effectiveTemplate = template.ifBlank {
+                "رمز التحقق الخاص بك في تطبيق حساب العامل الذكي هو: {code}"
+            }
+            if (effectiveTemplate.contains("{code}")) {
+                effectiveTemplate.replace("{code}", otpCode)
+            } else {
+                "$effectiveTemplate: $otpCode"
+            }
         }
+        return normalizeMessageFormatting(raw)
     }
 
     fun buildRewardMessageBody(
@@ -162,7 +181,7 @@ object PhoneNumberNormalizer {
 
         if (cleanType.isBlank() && cleanValue.isBlank() && cleanCustom.isNotBlank()) {
             val header = if (cleanCustom.contains("حساب العامل الذكي")) "" else "تطبيق حساب العامل الذكي\n"
-            return "$header$cleanCustom".trim()
+            return normalizeMessageFormatting("$header$cleanCustom")
         }
 
         val rewardLabel = listOfNotNull(
@@ -170,25 +189,31 @@ object PhoneNumberNormalizer {
             cleanValue.takeIf { it.isNotBlank() }
         ).joinToString(" - ").ifBlank { "مكافأة" }
 
-        return buildList {
-            add("حساب العامل الذكي")
-            if (cleanName.isNotBlank()) add("عزيزي $cleanName، تم منحك مكافأة: $rewardLabel")
-            else add("تم منحك مكافأة: $rewardLabel")
-            if (cleanReason.isNotBlank()) add("السبب: $cleanReason")
-            if (cleanDetails.isNotBlank()) add("التفاصيل: $cleanDetails")
-            else if (cleanCustom.isNotBlank()) add(cleanCustom)
-        }.joinToString("\n")
+        return normalizeMessageFormatting(
+            buildList {
+                add("حساب العامل الذكي")
+                if (cleanName.isNotBlank()) add("عزيزي $cleanName، تم منحك مكافأة: $rewardLabel")
+                else add("تم منحك مكافأة: $rewardLabel")
+                if (cleanReason.isNotBlank()) add("السبب: $cleanReason")
+                if (cleanDetails.isNotBlank()) add("التفاصيل: $cleanDetails")
+                else if (cleanCustom.isNotBlank()) add(cleanCustom)
+            }.joinToString("\n")
+        )
     }
 
     fun sanitizeField(raw: String?, maxLen: Int, preserveNewlines: Boolean = false): String {
         if (raw.isNullOrBlank()) return ""
         val cleaned = if (preserveNewlines) {
-            raw.replace("\r\n", "\n")
-                .replace(Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]"), "")
+            normalizeMessageFormatting(raw)
         } else {
-            raw.replace(Regex("[\\r\\n\\t]+"), " ")
-                .replace(Regex("[\\u0000-\\u001F\\u007F]"), "")
-        }.trim()
+            raw.replace("\\r\\n", " ")
+                .replace("\\n", " ")
+                .replace("\\r", " ")
+                .replace("\\t", " ")
+                .replace(Regex("[\\r\\n\\t]+"), " ")
+                .replace(Regex("[\\u0000-\\u001F\\u007F\\u200B-\\u200D\\uFEFF]"), "")
+                .trim()
+        }
         return if (cleaned.length > maxLen) cleaned.take(maxLen).trimEnd() else cleaned
     }
 

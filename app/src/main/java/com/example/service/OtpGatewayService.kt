@@ -7,8 +7,13 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
@@ -33,7 +38,21 @@ class OtpGatewayService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pollingJob: Job? = null
+    private var countsObserverJob: Job? = null
     private var wakeSignal = CompletableDeferred<Unit>()
+    private var networkCallbackRegistered = false
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            wakeSignal.complete(Unit)
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                wakeSignal.complete(Unit)
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -50,12 +69,16 @@ class OtpGatewayService : Service() {
             }
             ACTION_SYNC_NOW -> {
                 ensureForeground()
+                registerNetworkCallbackIfNeeded()
+                startCountsObserverIfNeeded()
                 startPollingLoopIfNeeded()
                 wakeSignal.complete(Unit)
                 return START_STICKY
             }
             else -> {
                 ensureForeground()
+                registerNetworkCallbackIfNeeded()
+                startCountsObserverIfNeeded()
                 startPollingLoopIfNeeded()
                 GatewayWatchdogJobService.schedule(applicationContext)
                 return START_STICKY
@@ -70,7 +93,9 @@ class OtpGatewayService : Service() {
 
     override fun onDestroy() {
         _isRunning.value = false
+        unregisterNetworkCallbackIfNeeded()
         pollingJob?.cancel()
+        countsObserverJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -89,6 +114,39 @@ class OtpGatewayService : Service() {
         _isRunning.value = true
     }
 
+    private fun registerNetworkCallbackIfNeeded() {
+        if (networkCallbackRegistered) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        runCatching {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(request, networkCallback)
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterNetworkCallbackIfNeeded() {
+        if (!networkCallbackRegistered) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        runCatching {
+            cm.unregisterNetworkCallback(networkCallback)
+        }
+        networkCallbackRegistered = false
+    }
+
+    private fun startCountsObserverIfNeeded() {
+        if (countsObserverJob?.isActive == true) return
+        val app = applicationContext as OtpGatewayApp
+        countsObserverJob = serviceScope.launch {
+            app.database.otpMessageDao().observeCounts().collect { counts ->
+                if (_isRunning.value) {
+                    updateNotification(counts)
+                }
+            }
+        }
+    }
+
     private fun startPollingLoopIfNeeded() {
         if (pollingJob?.isActive == true) return
         val app = applicationContext as OtpGatewayApp
@@ -101,19 +159,41 @@ class OtpGatewayService : Service() {
                     break
                 }
 
-                app.engine.runCycle()
-                val counts = app.database.otpMessageDao().getCountsSnapshot()
+                runCycleWithWakeLock(app)
+                val dao = app.database.otpMessageDao()
+                val counts = dao.getCountsSnapshot()
+                val nextRetryAt = dao.getNextRetryAt()
                 updateNotification(counts)
 
-                val delayMs = if (counts.pendingCount > 0) {
-                    2_000L
-                } else {
-                    config.pollIntervalSeconds.coerceIn(5, 300) * 1000L
-                }
+                val delayMs = computeNextPollDelayMs(
+                    pendingCount = counts.pendingCount,
+                    nextRetryAt = nextRetryAt,
+                    now = System.currentTimeMillis(),
+                    configuredIntervalSeconds = config.pollIntervalSeconds
+                )
                 val currentSignal = CompletableDeferred<Unit>()
                 wakeSignal = currentSignal
                 withTimeoutOrNull(delayMs) {
                     currentSignal.await()
+                }
+            }
+        }
+    }
+
+    private suspend fun runCycleWithWakeLock(app: OtpGatewayApp) {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wakeLock = runCatching {
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SmartSmsGateway::CycleLock")?.apply {
+                setReferenceCounted(false)
+                acquire(CYCLE_WAKELOCK_TIMEOUT_MS)
+            }
+        }.getOrNull()
+        try {
+            app.engine.runCycle()
+        } finally {
+            runCatching {
+                if (wakeLock?.isHeld == true) {
+                    wakeLock.release()
                 }
             }
         }
@@ -185,6 +265,24 @@ class OtpGatewayService : Service() {
         const val ACTION_START = "com.example.action.START_GATEWAY"
         const val ACTION_STOP = "com.example.action.STOP_GATEWAY"
         const val ACTION_SYNC_NOW = "com.example.action.SYNC_NOW"
+        private const val CYCLE_WAKELOCK_TIMEOUT_MS = 25_000L
+
+        internal fun computeNextPollDelayMs(
+            pendingCount: Int,
+            nextRetryAt: Long?,
+            now: Long,
+            configuredIntervalSeconds: Int
+        ): Long {
+            val baseIntervalMs = configuredIntervalSeconds.coerceIn(2, 300) * 1000L
+            return when {
+                nextRetryAt != null -> {
+                    val waitForRetry = (nextRetryAt - now).coerceAtLeast(400L)
+                    minOf(waitForRetry, 1_000L)
+                }
+                pendingCount > 0 -> 1_000L
+                else -> baseIntervalMs
+            }
+        }
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()

@@ -70,4 +70,38 @@ class PhoneNumberNormalizerTest {
         )
         assertEquals("رمزك في حساب العامل الذكي هو: 918273", msg)
     }
+
+    @Test
+    fun `converts literal escaped newlines tabs and strips invisible chars`() {
+        val raw = "مرحباً بك\u200B\\nرمز التحقق هو: 482910\\r\\nصالح لمدة 5 دقائق\\tالآن\uFEFF\n\n\nشكراً"
+        val formatted = PhoneNumberNormalizer.normalizeMessageFormatting(raw)
+        assertFalse("Must not contain literal \\n", formatted.contains("\\n"))
+        assertFalse("Must not contain literal \\r", formatted.contains("\\r"))
+        assertFalse("Must not contain literal \\t", formatted.contains("\\t"))
+        assertFalse("Must not contain zero-width chars", formatted.contains('\u200B') || formatted.contains('\uFEFF'))
+        assertEquals("مرحباً بك\nرمز التحقق هو: 482910\nصالح لمدة 5 دقائق الآن\n\nشكراً", formatted)
+    }
+
+    @Test
+    fun `normalizes literal newlines in custom otp and reward messages`() {
+        val otp = PhoneNumberNormalizer.buildMessageBody(
+            template = "رمزك: {code}",
+            otpCode = "123456",
+            customMessage = "حساب العامل الذكي\\nرمز الدخول: 123456\\nلا تشاركه مع أحد"
+        )
+        assertEquals("حساب العامل الذكي\nرمز الدخول: 123456\nلا تشاركه مع أحد", otp)
+
+        val reward = PhoneNumberNormalizer.buildRewardMessageBody(
+            recipientName = "أحمد",
+            rewardType = "رصيد",
+            rewardValue = "1000",
+            rewardReason = "تميّز",
+            rewardDetails = null,
+            customMessage = "مبروك أحمد\\nتم منحك مكافأة\\r\\nشكراً لجهودك"
+        )
+        assertEquals(
+            "حساب العامل الذكي\nعزيزي أحمد، تم منحك مكافأة: رصيد - 1000\nالسبب: تميّز\nمبروك أحمد\nتم منحك مكافأة\nشكراً لجهودك",
+            reward
+        )
+    }
 }

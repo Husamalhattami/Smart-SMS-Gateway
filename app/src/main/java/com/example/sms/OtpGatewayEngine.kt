@@ -88,11 +88,12 @@ class OtpGatewayEngine(
             val deviceId = preferences.getOrCreateDeviceId()
             val readiness = readinessProvider.check()
 
-            // 1. Recover stale SENDING messages (timeout > 45s without broadcast)
+            // 1. Recover stale SENDING messages (timeout > 20s without broadcast)
             recoverStaleSending(now)
 
             var syncedBack = 0
             var fetched = 0
+            var dispatchedImmediate = 0
             var skippedClaims = 0
             var alreadyProcessed = 0
             var droppedMalformed = 0
@@ -112,7 +113,7 @@ class OtpGatewayEngine(
                 syncedBack = syncResult.first
                 val otpSyncError: String? = syncResult.second
 
-                // 3. Pull pending OTP requests from otp_requests
+                // 3. Pull pending OTP requests from otp_requests and dispatch EACH immediately
                 if (config.supabaseUrl.isBlank() || apiKey.isBlank()) {
                     fetchError = "إعدادات اتصال Supabase (الرابط أو مفتاح anon) غير مكتملة"
                     preferences.recordSyncResult(now, fetchError)
@@ -158,7 +159,13 @@ class OtpGatewayEngine(
                             }
 
                             fetched++
-                            enqueueRemoteRequest(req, config, now)
+                            val insertedId = enqueueRemoteRequest(req, config, now)
+                            // Dispatch immediately to SIM modem without waiting for other rows or reward queue
+                            if (insertedId != null && !req.isRewardRequest) {
+                                if (dispatchSingleIfReady(insertedId, config, now, readiness)) {
+                                    dispatchedImmediate++
+                                }
+                            }
                         }
 
                         // Surface silent claim returning HTTP 200 [] (0 rows updated — e.g. RLS blocking UPDATE or status mismatch)
@@ -263,8 +270,8 @@ class OtpGatewayEngine(
                 }
             }
 
-            // 4. Dispatch due local messages (OTP + Reward + Renewal + Campaign) if phone is ready
-            val dispatched = processDueQueue(config, now, readiness)
+            // 4. Dispatch remaining due local messages (OTP retries + Reward + Renewal + Campaign)
+            val dispatched = dispatchedImmediate + processDueQueue(config, now, readiness)
 
             // 5. Sync again if online and any immediate validation/authorization errors occurred
             val extraSyncResult = if (readiness.isOnline) {
@@ -582,7 +589,7 @@ class OtpGatewayEngine(
         req: com.example.data.remote.RemoteOtpRequest,
         config: GatewayConfig,
         now: Long
-    ) {
+    ): String? {
         val isReward = req.isRewardRequest
         val messageType = if (isReward) SmsMessageType.REWARD.name else SmsMessageType.OTP.name
         val cleanRecipientName = PhoneNumberNormalizer.sanitizeField(req.recipientName, 40)
@@ -616,7 +623,7 @@ class OtpGatewayEngine(
                     recipientName = cleanRecipientName
                 )
             )
-            return
+            return null
         }
 
         // 2. Build message body according to type (Reward vs OTP)
@@ -648,7 +655,7 @@ class OtpGatewayEngine(
                         recipientName = cleanRecipientName
                     )
                 )
-                return
+                return null
             }
             built
         } else {
@@ -670,7 +677,7 @@ class OtpGatewayEngine(
                         messageType = SmsMessageType.OTP.name
                     )
                 )
-                return
+                return null
             }
             PhoneNumberNormalizer.buildMessageBody(
                 template = config.smsTemplate,
@@ -679,7 +686,7 @@ class OtpGatewayEngine(
             )
         }
 
-        when (val normalized = PhoneNumberNormalizer.normalize(req.phoneRaw)) {
+        return when (val normalized = PhoneNumberNormalizer.normalize(req.phoneRaw)) {
             is PhoneNormalizationResult.Invalid -> {
                 dao.insertIfAbsent(
                     OtpMessageEntity(
@@ -699,11 +706,42 @@ class OtpGatewayEngine(
                         recipientName = cleanRecipientName
                     )
                 )
+                null
             }
             is PhoneNormalizationResult.Valid -> {
-                dao.insertIfAbsent(
+                val localId = "remote-${req.remoteId}"
+                // Guard against duplicate identical OTP code sent to the same phone within 60s
+                if (!isReward) {
+                    val dup = dao.findRecentDuplicateOtp(
+                        phoneNormalized = normalized.e164,
+                        otpCode = req.otpCode,
+                        sinceMillis = now - OTP_DUPLICATE_WINDOW_MS
+                    )
+                    if (dup != null && dup.id != localId) {
+                        dao.insertIfAbsent(
+                            OtpMessageEntity(
+                                id = localId,
+                                remoteId = req.remoteId,
+                                phoneRaw = req.phoneRaw,
+                                phoneNormalized = normalized.e164,
+                                otpCode = req.otpCode,
+                                messageBody = messageBody,
+                                status = OtpStatus.FAILED,
+                                maxRetries = config.maxRetries,
+                                lastError = "تم منع تكرار إرسال نفس رمز التحقق خلال 60 ثانية لنفس الرقم",
+                                syncedToSupabase = false,
+                                createdAt = now,
+                                updatedAt = now,
+                                messageType = messageType,
+                                recipientName = cleanRecipientName
+                            )
+                        )
+                        return null
+                    }
+                }
+                val rowId = dao.insertIfAbsent(
                     OtpMessageEntity(
-                        id = "remote-${req.remoteId}",
+                        id = localId,
                         remoteId = req.remoteId,
                         phoneRaw = req.phoneRaw,
                         phoneNormalized = normalized.e164,
@@ -719,6 +757,7 @@ class OtpGatewayEngine(
                         recipientName = cleanRecipientName
                     )
                 )
+                if (rowId != -1L) localId else null
             }
         }
     }
@@ -857,6 +896,72 @@ class OtpGatewayEngine(
         }
     }
 
+    private suspend fun dispatchSingleIfReady(
+        localMessageId: String,
+        config: GatewayConfig,
+        now: Long,
+        readiness: DeviceReadinessState
+    ): Boolean {
+        val fresh = dao.getById(localMessageId) ?: return false
+        if (fresh.status == OtpStatus.SENT || fresh.status == OtpStatus.SENDING) return false
+        if (fresh.smsDispatched && fresh.status == OtpStatus.PENDING) return false
+
+        if (!smsDispatcher.hasSendSmsPermission()) {
+            dao.update(
+                fresh.copy(
+                    lastError = "صلاحية إرسال الرسائل (SEND_SMS) غير ممنوحة",
+                    updatedAt = now
+                )
+            )
+            return false
+        }
+        if (!readiness.canDispatchSms) {
+            val pauseReason = readiness.smsUnavailableReasonArabic
+                ?: "الهاتف غير جاهز للإرسال عبر الشريحة حالياً"
+            dao.update(
+                fresh.copy(
+                    lastError = pauseReason,
+                    updatedAt = now
+                )
+            )
+            return false
+        }
+
+        val subId = config.selectedSubscriptionId
+        val simLabel = simCardManager.resolveSimLabel(subId)
+
+        dao.update(
+            fresh.copy(
+                status = OtpStatus.SENDING,
+                smsDispatched = true,
+                lastError = null,
+                simSubscriptionId = subId,
+                simLabel = simLabel,
+                updatedAt = now
+            )
+        )
+
+        return when (
+            val dispatchResult = smsDispatcher.sendSms(
+                localMessageId = fresh.id,
+                destinationE164 = fresh.phoneNormalized,
+                body = fresh.messageBody,
+                subscriptionId = subId
+            )
+        ) {
+            is ImmediateDispatchResult.DispatchedToModem -> true
+            is ImmediateDispatchResult.FailedImmediately -> {
+                applyFailure(
+                    entity = fresh.copy(simSubscriptionId = subId, simLabel = simLabel),
+                    reason = dispatchResult.reasonArabic,
+                    isPermanent = dispatchResult.isPermanent,
+                    now = now
+                )
+                false
+            }
+        }
+    }
+
     private suspend fun processDueQueue(
         config: GatewayConfig,
         now: Long,
@@ -897,42 +1002,14 @@ class OtpGatewayEngine(
             if (fresh.status == OtpStatus.SENT || fresh.status == OtpStatus.SENDING) continue
             if (fresh.smsDispatched && fresh.status == OtpStatus.PENDING) continue
 
-            if (index > 0 && batchPaceDelayMs > 0L) {
+            // Zero artificial pacing delay for OTP messages; keep modest pacing for bulk marketing/renewal
+            val needsPacing = index > 0 && batchPaceDelayMs > 0L && fresh.messageType != SmsMessageType.OTP.name
+            if (needsPacing) {
                 delay(batchPaceDelayMs)
             }
 
-            val subId = config.selectedSubscriptionId
-            val simLabel = simCardManager.resolveSimLabel(subId)
-
-            dao.update(
-                fresh.copy(
-                    status = OtpStatus.SENDING,
-                    smsDispatched = true,
-                    simSubscriptionId = subId,
-                    simLabel = simLabel,
-                    updatedAt = now
-                )
-            )
-
-            when (
-                val dispatchResult = smsDispatcher.sendSms(
-                    localMessageId = fresh.id,
-                    destinationE164 = fresh.phoneNormalized,
-                    body = fresh.messageBody,
-                    subscriptionId = subId
-                )
-            ) {
-                is ImmediateDispatchResult.DispatchedToModem -> {
-                    count++
-                }
-                is ImmediateDispatchResult.FailedImmediately -> {
-                    applyFailure(
-                        entity = fresh.copy(simSubscriptionId = subId, simLabel = simLabel),
-                        reason = dispatchResult.reasonArabic,
-                        isPermanent = dispatchResult.isPermanent,
-                        now = now
-                    )
-                }
+            if (dispatchSingleIfReady(fresh.id, config, now, readiness)) {
+                count++
             }
         }
         return count
@@ -947,6 +1024,12 @@ class OtpGatewayEngine(
         val entity = dao.getById(messageId) ?: return
         val now = clock()
         if (resultCode == Activity.RESULT_OK) {
+            // Do not overwrite an already-failed SMS part from the same attempt with a later part's RESULT_OK
+            val timedOutRetry = entity.status == OtpStatus.RETRY_WAIT &&
+                entity.lastError?.contains("انتهت مهلة") == true
+            if (entity.status != OtpStatus.SENDING && !timedOutRetry) {
+                return
+            }
             if (!isLastPart && entity.status == OtpStatus.SENDING) {
                 return
             }
@@ -961,6 +1044,8 @@ class OtpGatewayEngine(
                 )
             )
         } else {
+            // Never downgrade an already accepted/delivered SMS due to a duplicate broadcast
+            if (entity.status == OtpStatus.SENT) return
             val reason = SmsStatusReceiver.mapResultCodeToArabicError(resultCode, errorCode)
             val permanent = SmsStatusReceiver.isPermanentFailure(resultCode)
             applyFailure(entity, reason, permanent, now)
@@ -1234,13 +1319,14 @@ class OtpGatewayEngine(
     }
 
     companion object {
-        private const val SENDING_TIMEOUT_MS = 45_000L
+        const val SENDING_TIMEOUT_MS = 20_000L
+        const val OTP_DUPLICATE_WINDOW_MS = 60_000L
 
         fun computeBackoffMillis(attempt: Int): Long {
             return when (attempt) {
-                1 -> 30_000L
-                2 -> 120_000L
-                else -> 300_000L
+                1 -> 5_000L
+                2 -> 15_000L
+                else -> 30_000L
             }
         }
 

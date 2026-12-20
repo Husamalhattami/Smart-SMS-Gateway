@@ -5,9 +5,11 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.telephony.SmsManager
 import androidx.core.content.ContextCompat
+import com.example.util.PhoneNumberNormalizer
 
 sealed class ImmediateDispatchResult {
     data object DispatchedToModem : ImmediateDispatchResult()
@@ -53,7 +55,8 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
             )
         }
 
-        if (body.isBlank()) {
+        val formattedBody = PhoneNumberNormalizer.normalizeMessageFormatting(body)
+        if (formattedBody.isBlank()) {
             return ImmediateDispatchResult.FailedImmediately(
                 reasonArabic = "نص رسالة التحقق فارغ",
                 isPermanent = true
@@ -62,41 +65,37 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
 
         return try {
             val smsManager = resolveSmsManager(subscriptionId)
-            val isBasicAscii = body.all { it.code < 128 }
+            val isBasicAscii = formattedBody.all { it.code < 128 }
             val singleSegmentMax = if (isBasicAscii) 160 else 70
-            val parts = if (body.length <= singleSegmentMax) {
-                arrayListOf(body)
+            val parts = if (formattedBody.length <= singleSegmentMax) {
+                arrayListOf(formattedBody)
             } else {
-                divideMessageSafely(smsManager, body, isBasicAscii)
+                divideMessageSafely(smsManager, formattedBody, isBasicAscii)
             }
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
 
-            val requestBase = localMessageId.hashCode()
-
             if (parts.size <= 1) {
-                val sentIntent = PendingIntent.getBroadcast(
-                    context,
-                    requestBase,
-                    Intent(context, SmsStatusReceiver::class.java).apply {
-                        action = SmsStatusReceiver.ACTION_SMS_SENT
-                        putExtra(SmsStatusReceiver.EXTRA_MESSAGE_ID, localMessageId)
-                    },
-                    flags
+                val sentIntent = buildStatusPendingIntent(
+                    localMessageId = localMessageId,
+                    action = SmsStatusReceiver.ACTION_SMS_SENT,
+                    partIndex = 0,
+                    totalParts = 1,
+                    isLastPart = true,
+                    flags = flags
                 )
-                val deliveredIntent = PendingIntent.getBroadcast(
-                    context,
-                    requestBase + 1,
-                    Intent(context, SmsStatusReceiver::class.java).apply {
-                        action = SmsStatusReceiver.ACTION_SMS_DELIVERED
-                        putExtra(SmsStatusReceiver.EXTRA_MESSAGE_ID, localMessageId)
-                    },
-                    flags
+                val deliveredIntent = buildStatusPendingIntent(
+                    localMessageId = localMessageId,
+                    action = SmsStatusReceiver.ACTION_SMS_DELIVERED,
+                    partIndex = 0,
+                    totalParts = 1,
+                    isLastPart = true,
+                    flags = flags
                 )
                 smsManager.sendTextMessage(
                     destinationE164,
                     null,
-                    body,
+                    formattedBody,
                     sentIntent,
                     deliveredIntent
                 )
@@ -106,26 +105,23 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
                 parts.forEachIndexed { index, _ ->
                     val isLastPart = index == parts.lastIndex
                     sentIntents.add(
-                        PendingIntent.getBroadcast(
-                            context,
-                            requestBase + (index * 2),
-                            Intent(context, SmsStatusReceiver::class.java).apply {
-                                action = SmsStatusReceiver.ACTION_SMS_SENT
-                                putExtra(SmsStatusReceiver.EXTRA_MESSAGE_ID, localMessageId)
-                                putExtra(SmsStatusReceiver.EXTRA_IS_LAST_PART, isLastPart)
-                            },
-                            flags
+                        buildStatusPendingIntent(
+                            localMessageId = localMessageId,
+                            action = SmsStatusReceiver.ACTION_SMS_SENT,
+                            partIndex = index,
+                            totalParts = parts.size,
+                            isLastPart = isLastPart,
+                            flags = flags
                         )
                     )
                     deliveredIntents.add(
-                        PendingIntent.getBroadcast(
-                            context,
-                            requestBase + (index * 2) + 1,
-                            Intent(context, SmsStatusReceiver::class.java).apply {
-                                action = SmsStatusReceiver.ACTION_SMS_DELIVERED
-                                putExtra(SmsStatusReceiver.EXTRA_MESSAGE_ID, localMessageId)
-                            },
-                            flags
+                        buildStatusPendingIntent(
+                            localMessageId = localMessageId,
+                            action = SmsStatusReceiver.ACTION_SMS_DELIVERED,
+                            partIndex = index,
+                            totalParts = parts.size,
+                            isLastPart = isLastPart,
+                            flags = flags
                         )
                     )
                 }
@@ -161,6 +157,34 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
         }
     }
 
+    private fun buildStatusPendingIntent(
+        localMessageId: String,
+        action: String,
+        partIndex: Int,
+        totalParts: Int,
+        isLastPart: Boolean,
+        flags: Int
+    ): PendingIntent {
+        val kind = if (action == SmsStatusReceiver.ACTION_SMS_SENT) "sent" else "delivered"
+        val uniqueUri = Uri.Builder()
+            .scheme("sms-gateway")
+            .authority("status")
+            .appendPath(localMessageId)
+            .appendPath(kind)
+            .appendPath(partIndex.toString())
+            .build()
+        val intent = Intent(context, SmsStatusReceiver::class.java).apply {
+            this.action = action
+            data = uniqueUri
+            putExtra(SmsStatusReceiver.EXTRA_MESSAGE_ID, localMessageId)
+            putExtra(SmsStatusReceiver.EXTRA_IS_LAST_PART, isLastPart)
+            putExtra(SmsStatusReceiver.EXTRA_PART_INDEX, partIndex)
+            putExtra(SmsStatusReceiver.EXTRA_TOTAL_PARTS, totalParts)
+        }
+        val requestCode = (uniqueUri.toString().hashCode() and 0x7FFFFFFF)
+        return PendingIntent.getBroadcast(context, requestCode, intent, flags)
+    }
+
     private fun divideMessageSafely(
         smsManager: SmsManager,
         body: String,
@@ -181,16 +205,36 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
 
     @Suppress("DEPRECATION")
     private fun resolveSmsManager(subscriptionId: Int): SmsManager {
+        val effectiveSubId = resolveValidSubscriptionId(subscriptionId)
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val base = context.getSystemService(SmsManager::class.java)
                 ?: SmsManager.getDefault()
-            if (subscriptionId != -1) base.createForSubscriptionId(subscriptionId) else base
+            if (effectiveSubId != -1) base.createForSubscriptionId(effectiveSubId) else base
         } else {
-            if (subscriptionId != -1) {
-                SmsManager.getSmsManagerForSubscriptionId(subscriptionId)
+            if (effectiveSubId != -1) {
+                SmsManager.getSmsManagerForSubscriptionId(effectiveSubId)
             } else {
                 SmsManager.getDefault()
             }
         }
+    }
+
+    private fun resolveValidSubscriptionId(requestedSubId: Int): Int {
+        if (requestedSubId == -1) return -1
+        val hasPhoneState = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPhoneState) return requestedSubId
+        return runCatching {
+            val subMgr = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE)
+                as? android.telephony.SubscriptionManager
+            val active = subMgr?.activeSubscriptionInfoList
+            when {
+                active.isNullOrEmpty() -> requestedSubId
+                active.any { it.subscriptionId == requestedSubId } -> requestedSubId
+                else -> active.first().subscriptionId
+            }
+        }.getOrDefault(requestedSubId)
     }
 }

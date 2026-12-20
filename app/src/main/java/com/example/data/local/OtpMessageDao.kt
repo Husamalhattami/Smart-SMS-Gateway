@@ -61,11 +61,43 @@ interface OtpMessageDao {
         SELECT * FROM otp_messages 
         WHERE status = 'PENDING' 
            OR (status = 'RETRY_WAIT' AND (nextRetryAt IS NULL OR nextRetryAt <= :now))
-        ORDER BY createdAt ASC
+        ORDER BY 
+            CASE messageType
+                WHEN 'OTP' THEN 0
+                WHEN 'REWARD' THEN 1
+                WHEN 'RENEWAL' THEN 2
+                ELSE 3
+            END ASC,
+            createdAt ASC
         LIMIT :limit
         """
     )
-    suspend fun getDueMessages(now: Long, limit: Int = 20): List<OtpMessageEntity>
+    suspend fun getDueMessages(now: Long, limit: Int = 25): List<OtpMessageEntity>
+
+    @Query(
+        """
+        SELECT * FROM otp_messages
+        WHERE messageType = 'OTP'
+          AND phoneNormalized = :phoneNormalized
+          AND otpCode = :otpCode
+          AND status IN ('SENT', 'SENDING', 'PENDING')
+          AND createdAt >= :sinceMillis
+        LIMIT 1
+        """
+    )
+    suspend fun findRecentDuplicateOtp(
+        phoneNormalized: String,
+        otpCode: String,
+        sinceMillis: Long
+    ): OtpMessageEntity?
+
+    @Query(
+        """
+        SELECT MIN(nextRetryAt) FROM otp_messages
+        WHERE status = 'RETRY_WAIT' AND nextRetryAt IS NOT NULL
+        """
+    )
+    suspend fun getNextRetryAt(): Long?
 
     @Query(
         """

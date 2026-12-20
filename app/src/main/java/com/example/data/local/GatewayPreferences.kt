@@ -25,7 +25,7 @@ data class GatewayConfig(
     val codeColumn: String = "otp_code",
     val messageColumn: String = "message",
     val statusColumn: String = "status",
-    val pollIntervalSeconds: Int = 10,
+    val pollIntervalSeconds: Int = 3,
     val maxRetries: Int = 3,
     val smsTemplate: String = "رمز التحقق الخاص بك في تطبيق حساب العامل الذكي هو: {code}",
     val selectedSubscriptionId: Int = -1,
@@ -172,7 +172,7 @@ class GatewayPreferences(private val context: Context) {
             codeColumn = prefs[Keys.CODE_COLUMN]?.ifBlank { "otp_code" } ?: "otp_code",
             messageColumn = prefs[Keys.MESSAGE_COLUMN]?.ifBlank { "message" } ?: "message",
             statusColumn = prefs[Keys.STATUS_COLUMN]?.ifBlank { "status" } ?: "status",
-            pollIntervalSeconds = (prefs[Keys.POLL_INTERVAL_SECONDS] ?: 10).coerceIn(5, 300),
+            pollIntervalSeconds = (prefs[Keys.POLL_INTERVAL_SECONDS] ?: 3).coerceIn(2, 300),
             maxRetries = (prefs[Keys.MAX_RETRIES] ?: 3).coerceIn(0, 10),
             smsTemplate = prefs[Keys.SMS_TEMPLATE]?.ifBlank {
                 "رمز التحقق الخاص بك في تطبيق حساب العامل الذكي هو: {code}"
@@ -242,7 +242,7 @@ class GatewayPreferences(private val context: Context) {
             prefs[Keys.CODE_COLUMN] = codeColumn.trim().ifBlank { "otp_code" }
             prefs[Keys.MESSAGE_COLUMN] = messageColumn.trim().ifBlank { "message" }
             prefs[Keys.STATUS_COLUMN] = statusColumn.trim().ifBlank { "status" }
-            prefs[Keys.POLL_INTERVAL_SECONDS] = pollIntervalSeconds.coerceIn(5, 300)
+            prefs[Keys.POLL_INTERVAL_SECONDS] = pollIntervalSeconds.coerceIn(2, 300)
             prefs[Keys.MAX_RETRIES] = maxRetries.coerceIn(0, 10)
             prefs[Keys.SMS_TEMPLATE] = smsTemplate.trim()
             prefs[Keys.AUTO_START_BOOT] = autoStartOnBoot

@@ -537,10 +537,10 @@ fun SettingsScreen(
                                 )
                             }
                             Slider(
-                                value = pollSeconds.toFloat(),
-                                onValueChange = { pollSeconds = it.roundToInt() },
-                                valueRange = 5f..60f,
-                                steps = 10
+                                value = pollSeconds.toFloat().coerceIn(2f, 60f),
+                                onValueChange = { pollSeconds = it.roundToInt().coerceIn(2, 60) },
+                                valueRange = 2f..60f,
+                                steps = 57
                             )
                         }
 
@@ -552,7 +552,7 @@ fun SettingsScreen(
                             Column {
                                 Text("الحد الأقصى لإعادة المحاولة عند الفشل", style = MaterialTheme.typography.bodyMedium)
                                 Text(
-                                    text = "تأخير تدريجي: 30 ث ← دقيقتان ← 5 دقائق",
+                                    text = "تأخير تدريجي سريع: 5 ث ← 15 ث ← 30 ث",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

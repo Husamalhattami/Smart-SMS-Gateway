@@ -9,12 +9,21 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.AppDatabase
 import com.example.data.local.GatewayConfig
 import com.example.data.local.GatewayPreferences
+import com.example.data.local.OtpMessageEntity
 import com.example.data.local.OtpStatus
 import com.example.data.local.SecretStorage
+import com.example.data.local.SmsMessageType
+import com.example.data.remote.RewardSmsGatewayClient
 import com.example.data.remote.SupabaseClient
+import com.example.service.OtpGatewayService
 import com.example.sms.AndroidSmsDispatcher
+import com.example.sms.ImmediateDispatchResult
 import com.example.sms.OtpGatewayEngine
 import com.example.sms.SimCardManager
+import com.example.sms.SmsDispatcher
+import com.example.sms.SmsStatusReceiver
+import com.example.ui.components.SmsStatusTone
+import com.example.ui.components.resolveSmsStatusPresentation
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import okhttp3.Interceptor
@@ -911,5 +920,355 @@ class OtpGatewayEngineRobolectricTest {
         assertNotNull(parsed)
         assertFalse("Explicit null is_authorized must be rejected", parsed!!.authorized)
         assertFalse(parsed.authFlagAllowed)
+    }
+
+    @Test
+    fun `dispatches otp immediately before reward queue and applies zero pacing delay between otps`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 3,
+            maxRetries = 3,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+        prefs.updateRewardGatewaySettings(enabled = true, functionName = "reward-sms-gateway")
+
+        val events = mutableListOf<String>()
+        val dispatchTimes = mutableListOf<Long>()
+
+        val recordingDispatcher = object : SmsDispatcher {
+            override fun hasSendSmsPermission(): Boolean = true
+            override fun sendSms(
+                localMessageId: String,
+                destinationE164: String,
+                body: String,
+                subscriptionId: Int
+            ): ImmediateDispatchResult {
+                events.add("dispatch:$localMessageId")
+                dispatchTimes.add(System.currentTimeMillis())
+                return ImmediateDispatchResult.DispatchedToModem
+            }
+        }
+
+        val okHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val (code, body) = when {
+                url.contains("/functions/v1/reward-sms-gateway") -> {
+                    events.add("reward_fetch")
+                    500 to """{"error":"reward temporarily slow"}"""
+                }
+                req.method == "GET" && url.contains("status=eq.pending") -> {
+                    200 to """[
+                        {"id":"fast-1","phone":"771111111","otp_code":"111111","status":"pending"},
+                        {"id":"fast-2","phone":"772222222","otp_code":"222222","status":"pending"}
+                    ]"""
+                }
+                req.method == "PATCH" && url.contains("status=eq.pending") -> {
+                    val id = if (url.contains("fast-1")) "fast-1" else "fast-2"
+                    200 to """[{"id":"$id","status":"processing"}]"""
+                }
+                else -> 200 to "[]"
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message("OK")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+
+        val fastSecret = object : SecretStorage {
+            override fun saveSupabaseApiKey(apiKey: String) {}
+            override fun getSupabaseApiKey(): String = "valid-anon-key"
+            override fun hasApiKey(): Boolean = true
+            override fun clearApiKey() {}
+            override fun saveGatewayFunctionToken(token: String) {}
+            override fun getGatewayFunctionToken(): String = ""
+            override fun hasGatewayFunctionToken(): Boolean = false
+            override fun clearGatewayFunctionToken() {}
+            override fun saveRewardGatewayToken(token: String) {}
+            override fun getRewardGatewayToken(): String = "reward-tok-123"
+            override fun hasRewardGatewayToken(): Boolean = true
+            override fun clearRewardGatewayToken() {}
+        }
+
+        val testEngine = OtpGatewayEngine(
+            dao = db.otpMessageDao(),
+            preferences = prefs,
+            secretStorage = fastSecret,
+            supabaseClient = SupabaseClient(okHttp),
+            smsDispatcher = recordingDispatcher,
+            simCardManager = SimCardManager(context),
+            rewardGatewayClient = RewardSmsGatewayClient(okHttp),
+            clock = { fakeClock.get() },
+            batchPaceDelayMs = 800L
+        )
+
+        val summary = testEngine.runCycle()
+        assertEquals(2, summary.fetchedCount)
+        assertEquals(2, summary.dispatchedCount)
+        val firstDispatchIdx = events.indexOf("dispatch:remote-fast-1")
+        val secondDispatchIdx = events.indexOf("dispatch:remote-fast-2")
+        val rewardFetchIdx = events.indexOf("reward_fetch")
+        assertTrue("OTP 1 must dispatch before reward queue fetch: $events", firstDispatchIdx in 0 until rewardFetchIdx)
+        assertTrue("OTP 2 must dispatch before reward queue fetch: $events", secondDispatchIdx in 0 until rewardFetchIdx)
+        assertTrue(
+            "Consecutive OTP dispatches must not incur 800ms bulk pacing delay",
+            (dispatchTimes[1] - dispatchTimes[0]) < 400L
+        )
+    }
+
+    @Test
+    fun `queue priority dispatches OTP before older campaign renewal and reward messages`() = runTest {
+        val dao = db.otpMessageDao()
+        val baseTime = 1_700_000_000_000L
+        dao.insertIfAbsent(
+            OtpMessageEntity(
+                id = "camp-1", phoneRaw = "771000001", phoneNormalized = "+967771000001",
+                otpCode = "-", messageBody = "عرض", status = OtpStatus.PENDING,
+                createdAt = baseTime, updatedAt = baseTime, messageType = SmsMessageType.CAMPAIGN.name
+            )
+        )
+        dao.insertIfAbsent(
+            OtpMessageEntity(
+                id = "ren-1", phoneRaw = "771000002", phoneNormalized = "+967771000002",
+                otpCode = "-", messageBody = "تجديد", status = OtpStatus.PENDING,
+                createdAt = baseTime + 10, updatedAt = baseTime + 10, messageType = SmsMessageType.RENEWAL.name
+            )
+        )
+        dao.insertIfAbsent(
+            OtpMessageEntity(
+                id = "rew-1", phoneRaw = "771000003", phoneNormalized = "+967771000003",
+                otpCode = "-", messageBody = "مكافأة", status = OtpStatus.PENDING,
+                createdAt = baseTime + 20, updatedAt = baseTime + 20, messageType = SmsMessageType.REWARD.name
+            )
+        )
+        dao.insertIfAbsent(
+            OtpMessageEntity(
+                id = "otp-1", phoneRaw = "771000004", phoneNormalized = "+967771000004",
+                otpCode = "999111", messageBody = "رمزك 999111", status = OtpStatus.PENDING,
+                createdAt = baseTime + 1000, updatedAt = baseTime + 1000, messageType = SmsMessageType.OTP.name
+            )
+        )
+
+        val dueIds = dao.getDueMessages(baseTime + 2000).map { it.id }
+        assertEquals(listOf("otp-1", "rew-1", "ren-1", "camp-1"), dueIds)
+    }
+
+    @Test
+    fun `prevents duplicate identical otp for same phone within 60 seconds`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 3,
+            maxRetries = 3,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        var dispatchedCalls = 0
+        val countingDispatcher = object : SmsDispatcher {
+            override fun hasSendSmsPermission(): Boolean = true
+            override fun sendSms(
+                localMessageId: String,
+                destinationE164: String,
+                body: String,
+                subscriptionId: Int
+            ): ImmediateDispatchResult {
+                dispatchedCalls++
+                return ImmediateDispatchResult.DispatchedToModem
+            }
+        }
+
+        val okHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val body = when {
+                req.method == "GET" && url.contains("status=eq.pending") ->
+                    """[
+                        {"id":"dup-a","phone":"771234567","otp_code":"654321","status":"pending"},
+                        {"id":"dup-b","phone":"0771234567","otp_code":"654321","status":"pending"}
+                    ]"""
+                req.method == "PATCH" && url.contains("status=eq.pending") ->
+                    """[{"id":"ok","status":"processing"}]"""
+                else -> """[{"id":"ok"}]"""
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+
+        val testEngine = OtpGatewayEngine(
+            dao = db.otpMessageDao(),
+            preferences = prefs,
+            secretStorage = FakeSecretStorage("valid-test-key"),
+            supabaseClient = SupabaseClient(okHttp),
+            smsDispatcher = countingDispatcher,
+            simCardManager = SimCardManager(context),
+            clock = { fakeClock.get() }
+        )
+
+        val summary = testEngine.runCycle()
+        assertEquals(2, summary.fetchedCount)
+        assertEquals("Only the first identical OTP within 60s should dispatch", 1, dispatchedCalls)
+        assertEquals(1, summary.dispatchedCount)
+
+        val second = db.otpMessageDao().getByRemoteId("dup-b")!!
+        assertEquals(OtpStatus.FAILED, second.status)
+        assertTrue(second.lastError.orEmpty().contains("60 ثانية"))
+    }
+
+    @Test
+    fun `multipart part failure is not overwritten by late RESULT_OK from another part`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 3,
+            maxRetries = 2,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        engine.runCycle()
+
+        // Part 0 fails with NO_SERVICE -> enters RETRY_WAIT
+        engine.handleSentBroadcast(
+            messageId = "remote-req-101",
+            resultCode = SmsManager.RESULT_ERROR_NO_SERVICE,
+            errorCode = 0,
+            isLastPart = false
+        )
+        val afterPart0Fail = db.otpMessageDao().getByRemoteId("req-101")!!
+        assertEquals(OtpStatus.RETRY_WAIT, afterPart0Fail.status)
+
+        // Late RESULT_OK from part 1 must NOT mark the message SENT
+        engine.handleSentBroadcast(
+            messageId = "remote-req-101",
+            resultCode = Activity.RESULT_OK,
+            errorCode = -1,
+            isLastPart = true
+        )
+        val afterLateOk = db.otpMessageDao().getByRemoteId("req-101")!!
+        assertEquals(OtpStatus.RETRY_WAIT, afterLateOk.status)
+    }
+
+    @Test
+    fun `delivered broadcast records deliveredAt and ui distinguishes carrier accepted vs handset delivered`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 3,
+            maxRetries = 2,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        engine.runCycle()
+
+        val queuedUi = resolveSmsStatusPresentation(OtpStatus.PENDING, null, null)
+        assertEquals("استلام الطلب", queuedUi.labelArabic)
+
+        val sendingUi = resolveSmsStatusPresentation(OtpStatus.SENDING, null, null)
+        assertEquals("جارٍ الإرسال...", sendingUi.labelArabic)
+
+        val netWaitUi = resolveSmsStatusPresentation(
+            OtpStatus.RETRY_WAIT,
+            null,
+            "لا توجد تغطية شبكة للهاتف حالياً (NO_SERVICE)"
+        )
+        assertEquals("انتظار الشبكة", netWaitUi.labelArabic)
+        assertEquals(SmsStatusTone.WAITING, netWaitUi.tone)
+
+        engine.handleSentBroadcast("remote-req-101", Activity.RESULT_OK, -1, true)
+        val carrierAccepted = db.otpMessageDao().getByRemoteId("req-101")!!
+        assertEquals(OtpStatus.SENT, carrierAccepted.status)
+        assertNotNull(carrierAccepted.sentAt)
+        val carrierUi = resolveSmsStatusPresentation(carrierAccepted.status, carrierAccepted.deliveredAt, null)
+        assertEquals("تم تسليمها لشركة الاتصالات", carrierUi.labelArabic)
+
+        fakeClock.addAndGet(2_500L)
+        engine.handleDeliveredBroadcast("remote-req-101", Activity.RESULT_OK)
+        val delivered = db.otpMessageDao().getByRemoteId("req-101")!!
+        assertEquals(OtpStatus.SENT, delivered.status)
+        assertEquals(carrierAccepted.sentAt, delivered.sentAt)
+        assertNotNull(delivered.deliveredAt)
+        val deliveredUi = resolveSmsStatusPresentation(delivered.status, delivered.deliveredAt, null)
+        assertEquals("تم التسليم إلى هاتف المستلم", deliveredUi.labelArabic)
+    }
+
+    @Test
+    fun `maps Android SmsManager error codes to exact Arabic labels and classifies permanent failures`() {
+        val generic = SmsStatusReceiver.mapResultCodeToArabicError(SmsManager.RESULT_ERROR_GENERIC_FAILURE, -1)
+        assertTrue(generic.contains("SMS_SEND_FAILED"))
+
+        val radioOff = SmsStatusReceiver.mapResultCodeToArabicError(SmsManager.RESULT_ERROR_RADIO_OFF, -1)
+        assertTrue(radioOff.contains("RADIO_OFF"))
+
+        val noService = SmsStatusReceiver.mapResultCodeToArabicError(SmsManager.RESULT_ERROR_NO_SERVICE, 38)
+        assertTrue(noService.contains("NO_SERVICE") && noService.contains("38"))
+
+        val limit = SmsStatusReceiver.mapResultCodeToArabicError(SmsManager.RESULT_ERROR_LIMIT_EXCEEDED, -1)
+        assertTrue(limit.contains("LIMIT_EXCEEDED"))
+
+        val fdn = SmsStatusReceiver.mapResultCodeToArabicError(SmsManager.RESULT_ERROR_FDN_CHECK_FAILURE, -1)
+        assertTrue(fdn.contains("FDN_CHECK_FAILURE"))
+        assertTrue(SmsStatusReceiver.isPermanentFailure(SmsManager.RESULT_ERROR_FDN_CHECK_FAILURE))
+        assertFalse(SmsStatusReceiver.isPermanentFailure(SmsManager.RESULT_ERROR_NO_SERVICE))
+    }
+
+    @Test
+    fun `stale SENDING timeout triggers at 20s and smart service poll delay stays tight`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 3,
+            maxRetries = 2,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        engine.runCycle()
+        assertEquals(OtpStatus.SENDING, db.otpMessageDao().getByRemoteId("req-101")!!.status)
+
+        fakeClock.addAndGet(21_000L)
+        engine.runCycle()
+        val recovered = db.otpMessageDao().getByRemoteId("req-101")!!
+        assertEquals(OtpStatus.RETRY_WAIT, recovered.status)
+        assertEquals(1, recovered.retryCount)
+        assertTrue(interceptor.statusUpdates.any { it.contains("\"retrying\"") && it.contains("مهلة") })
+
+        val now = 10_000L
+        assertEquals(3_000L, OtpGatewayService.computeNextPollDelayMs(0, null, now, 3))
+        assertEquals(1_000L, OtpGatewayService.computeNextPollDelayMs(2, null, now, 10))
+        assertEquals(1_000L, OtpGatewayService.computeNextPollDelayMs(1, now + 5_000L, now, 10))
+        assertEquals(400L, OtpGatewayService.computeNextPollDelayMs(1, now - 100L, now, 10))
+        assertEquals(2_000L, OtpGatewayService.computeNextPollDelayMs(0, null, now, 1))
     }
 }

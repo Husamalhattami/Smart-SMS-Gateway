@@ -2,8 +2,15 @@ package com.example.ui
 
 import android.Manifest
 import android.app.Application
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.PowerManager
 import androidx.core.content.ContextCompat
@@ -188,8 +195,77 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         initialValue = GatewayUiState()
     )
 
+    private var networkCallbackRegistered = false
+    private var environmentReceiverRegistered = false
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            refreshEnvironment()
+        }
+
+        override fun onLost(network: Network) {
+            refreshEnvironment()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            refreshEnvironment()
+        }
+    }
+
+    private val environmentReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            refreshEnvironment()
+        }
+    }
+
     init {
         refreshEnvironment()
+        registerEnvironmentMonitors()
+    }
+
+    private fun registerEnvironmentMonitors() {
+        val ctx = getApplication<Application>()
+        if (!networkCallbackRegistered) {
+            runCatching {
+                val cm = ctx.getSystemService(ConnectivityManager::class.java)
+                val req = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                cm?.registerNetworkCallback(req, networkCallback)
+                networkCallbackRegistered = cm != null
+            }
+        }
+        if (!environmentReceiverRegistered) {
+            runCatching {
+                val filter = IntentFilter().apply {
+                    addAction(Intent.ACTION_AIRPLANE_MODE_CHANGED)
+                    addAction("android.intent.action.SIM_STATE_CHANGED")
+                    addAction("android.telephony.action.DEFAULT_SUBSCRIPTION_CHANGED")
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    ctx.registerReceiver(environmentReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    ctx.registerReceiver(environmentReceiver, filter)
+                }
+                environmentReceiverRegistered = true
+            }
+        }
+    }
+
+    override fun onCleared() {
+        val ctx = getApplication<Application>()
+        if (networkCallbackRegistered) {
+            runCatching {
+                val cm = ctx.getSystemService(ConnectivityManager::class.java)
+                cm?.unregisterNetworkCallback(networkCallback)
+            }
+            networkCallbackRegistered = false
+        }
+        if (environmentReceiverRegistered) {
+            runCatching { ctx.unregisterReceiver(environmentReceiver) }
+            environmentReceiverRegistered = false
+        }
+        super.onCleared()
     }
 
     fun refreshEnvironment() {
@@ -440,8 +516,12 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val queued = engine.retryMessage(id)
             if (queued) {
-                engine.runCycle()
-                _snackbarEvents.emit("تمت إعادة جدولة الرسالة الفاشلة للإرسال دون تكرار")
+                if (uiState.value.isServiceRunning) {
+                    OtpGatewayService.syncNow(app)
+                } else {
+                    engine.runCycle()
+                }
+                _snackbarEvents.emit("تمت إعادة جدولة الرسالة للإرسال الفوري دون تكرار")
             } else {
                 _snackbarEvents.emit("لا يمكن إعادة إرسال رسالة تم إرسالها أو يجري إرسالها حالياً")
             }
