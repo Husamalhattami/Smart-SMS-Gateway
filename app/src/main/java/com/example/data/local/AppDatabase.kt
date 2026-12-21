@@ -20,7 +20,7 @@ class OtpTypeConverters {
 
 @Database(
     entities = [OtpMessageEntity::class, CampaignEntity::class, OptOutEntity::class],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 @TypeConverters(OtpTypeConverters::class)
@@ -77,6 +77,14 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE otp_messages ADD COLUMN attemptId TEXT")
+                db.execSQL("ALTER TABLE otp_messages ADD COLUMN attemptStartedAt INTEGER")
+                db.execSQL("ALTER TABLE otp_messages ADD COLUMN isUncertainOutcome INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -84,7 +92,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "otp_sms_gateway.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }

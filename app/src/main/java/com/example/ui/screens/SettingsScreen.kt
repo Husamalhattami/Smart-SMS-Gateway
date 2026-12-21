@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -27,7 +28,9 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.CardGiftcard
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SimCard
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Visibility
@@ -59,8 +62,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -68,6 +73,8 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.example.ui.GatewayUiState
 import com.example.ui.components.AndroidLimitationsCard
+import com.example.ui.theme.AmberWarning
+import com.example.ui.theme.CobaltPrimary
 import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.EmeraldVibrant
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -193,26 +200,18 @@ fun SettingsScreen(
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.SimCard,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                            Text(
-                                text = "اختيار شريحة الاتصال للإرسال",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                        }
+                        SettingsSectionHeader(
+                            icon = Icons.Default.SimCard,
+                            title = "اختيار شريحة الاتصال للإرسال",
+                            subtitle = "تحديد شريحة SIM المستخدمة لإرسال OTP والرسائل",
+                            tint = CobaltPrimary
+                        )
 
                         if (!state.permissions.hasReadPhoneState) {
                             Text(
@@ -257,7 +256,7 @@ fun SettingsScreen(
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -268,20 +267,13 @@ fun SettingsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Storage,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                                Text(
-                                    text = "إعدادات اتصال Supabase",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                            }
+                            SettingsSectionHeader(
+                                icon = Icons.Default.Storage,
+                                title = "إعدادات اتصال Supabase",
+                                subtitle = "ربط آمن بدون وضع service_role داخل التطبيق",
+                                tint = CobaltPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
                             TextButton(
                                 onClick = onOpenSqlGuide,
                                 modifier = Modifier.height(48.dp)
@@ -342,11 +334,11 @@ fun SettingsScreen(
 
                         val usingDedicatedOtpEdge = state.hasStoredGatewayToken && state.config.useEdgeFunctionForSubscribers
                         Surface(
-                            color = (if (usingDedicatedOtpEdge) EmeraldVibrant else Color(0xFFD97706)).copy(alpha = 0.1f),
+                            color = (if (usingDedicatedOtpEdge) EmeraldVibrant else AmberWarning).copy(alpha = 0.1f),
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(
                                 1.dp,
-                                (if (usingDedicatedOtpEdge) EmeraldVibrant else Color(0xFFD97706)).copy(alpha = 0.35f)
+                                (if (usingDedicatedOtpEdge) EmeraldVibrant else AmberWarning).copy(alpha = 0.35f)
                             )
                         ) {
                             Row(
@@ -359,7 +351,7 @@ fun SettingsScreen(
                                 Icon(
                                     imageVector = if (usingDedicatedOtpEdge) Icons.Default.Lock else Icons.Default.ErrorOutline,
                                     contentDescription = null,
-                                    tint = if (usingDedicatedOtpEdge) EmeraldVibrant else Color(0xFFD97706),
+                                    tint = if (usingDedicatedOtpEdge) EmeraldVibrant else AmberWarning,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
@@ -496,15 +488,17 @@ fun SettingsScreen(
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Text(
-                            text = "قالب الرسالة وسياسة المحاولات",
-                            style = MaterialTheme.typography.titleMedium
+                        SettingsSectionHeader(
+                            icon = Icons.Default.Shield,
+                            title = "قالب الرسالة وحماية منع التكرار",
+                            subtitle = "الأولوية لمنع إرسال رمز OTP مرتين عند الشك بالنتيجة",
+                            tint = EmeraldVibrant
                         )
 
                         OutlinedTextField(
@@ -544,15 +538,28 @@ fun SettingsScreen(
                             )
                         }
 
+                        Surface(
+                            color = CobaltPrimary.copy(alpha = 0.08f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, CobaltPrimary.copy(alpha = 0.25f))
+                        ) {
+                            Text(
+                                text = "سياسة منع التكرار لرموز OTP: عند انتهاء المهلة (30 ث) أو فشل غامض تتوقف إعادة المحاولة تلقائياً (0 إعادة) وتُسجّل الحالة كـ «نتيجة غير مؤكدة». أما عند الفشل المؤكد قبل مغادرة الهاتف (مثل انقطاع الشبكة) فيُسمح بإعادة واحدة كحد أقصى لرسائل OTP (إجمالي محاولتين). كل محاولة ترتبط بمعرّف attempt_id فريد لمنع تداخل التأكيدات.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column {
-                                Text("الحد الأقصى لإعادة المحاولة عند الفشل", style = MaterialTheme.typography.bodyMedium)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("الحد الأقصى لإعادة المحاولة (فشل مؤكد)", style = MaterialTheme.typography.bodyMedium)
                                 Text(
-                                    text = "تأخير تدريجي سريع: 5 ث ← 15 ث ← 30 ث",
+                                    text = "الافتراضي 1 • يُقيّد OTP تلقائياً عند 1 كحد أقصى",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -626,7 +633,7 @@ fun SettingsScreen(
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -637,21 +644,13 @@ fun SettingsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            SettingsSectionHeader(
+                                icon = Icons.Default.People,
+                                title = "ربط مشتركي «حساب العامل الذكي»",
+                                subtitle = "جلب آمن عبر Edge Function",
+                                tint = CobaltPrimary,
                                 modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.People,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                                Text(
-                                    text = "ربط مشتركي «حساب العامل الذكي»",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                            }
+                            )
                             TextButton(
                                 onClick = onOpenCoordinationSqlGuide,
                                 modifier = Modifier.height(48.dp)
@@ -895,7 +894,7 @@ fun SettingsScreen(
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -906,17 +905,13 @@ fun SettingsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "بوابة رسائل المكافآت المستقلة",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                                Text(
-                                    text = "جدول public.reward_sms_requests (منفصل عن OTP)",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            SettingsSectionHeader(
+                                icon = Icons.Default.CardGiftcard,
+                                title = "بوابة رسائل المكافآت المستقلة",
+                                subtitle = "جدول public.reward_sms_requests (منفصل عن OTP)",
+                                tint = EmeraldVibrant,
+                                modifier = Modifier.weight(1f)
+                            )
                             Switch(
                                 checked = rewardGatewayEnabled,
                                 onCheckedChange = { rewardGatewayEnabled = it },
@@ -1071,6 +1066,49 @@ private fun SimOptionRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSectionHeader(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    tint: Color,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Surface(
+            modifier = Modifier.size(38.dp),
+            shape = RoundedCornerShape(11.dp),
+            color = tint.copy(alpha = 0.12f),
+            border = BorderStroke(1.dp, tint.copy(alpha = 0.25f))
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+        Column {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

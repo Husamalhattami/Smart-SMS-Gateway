@@ -88,7 +88,7 @@ class OtpGatewayEngine(
             val deviceId = preferences.getOrCreateDeviceId()
             val readiness = readinessProvider.check()
 
-            // 1. Recover stale SENDING messages (timeout > 20s without broadcast)
+            // 1. Recover stale SENDING messages (timeout > 30s without broadcast)
             recoverStaleSending(now)
 
             var syncedBack = 0
@@ -539,6 +539,7 @@ class OtpGatewayEngine(
         val simLabel = simCardManager.resolveSimLabel(config.selectedSubscriptionId)
         val renderedBody = SubscriptionDateParser.renderSubscriberMessage(messageTemplate, subscriber)
         val id = "renewal-${UUID.randomUUID()}"
+        val attemptId = UUID.randomUUID().toString()
 
         val entity = OtpMessageEntity(
             id = id,
@@ -557,7 +558,10 @@ class OtpGatewayEngine(
             updatedAt = now,
             messageType = SmsMessageType.RENEWAL.name,
             campaignId = null,
-            recipientName = subscriber.name
+            recipientName = subscriber.name,
+            attemptId = attemptId,
+            attemptStartedAt = now,
+            isUncertainOutcome = false
         )
         dao.insertIfAbsent(entity)
 
@@ -566,7 +570,8 @@ class OtpGatewayEngine(
                 localMessageId = id,
                 destinationE164 = normalizedPhone,
                 body = renderedBody,
-                subscriptionId = config.selectedSubscriptionId
+                subscriptionId = config.selectedSubscriptionId,
+                attemptId = attemptId
             )
         ) {
             is ImmediateDispatchResult.DispatchedToModem -> {
@@ -710,7 +715,7 @@ class OtpGatewayEngine(
             }
             is PhoneNormalizationResult.Valid -> {
                 val localId = "remote-${req.remoteId}"
-                // Guard against duplicate identical OTP code sent to the same phone within 60s
+                // Guard against duplicate identical OTP code sent/queued/retrying/uncertain within 120s
                 if (!isReward) {
                     val dup = dao.findRecentDuplicateOtp(
                         phoneNormalized = normalized.e164,
@@ -718,6 +723,14 @@ class OtpGatewayEngine(
                         sinceMillis = now - OTP_DUPLICATE_WINDOW_MS
                     )
                     if (dup != null && dup.id != localId) {
+                        val dupReason = when {
+                            dup.isUncertainOutcome ->
+                                "تم منع تكرار نفس رمز التحقق خلال 120 ثانية — توجد محاولة سابقة نتيجتها غير مؤكدة"
+                            dup.status == OtpStatus.RETRY_WAIT ->
+                                "تم منع تكرار نفس رمز التحقق خلال 120 ثانية — يوجد طلب سابق بانتظار إعادة المحاولة (RETRY_WAIT)"
+                            else ->
+                                "تم منع تكرار إرسال نفس رمز التحقق خلال 120 ثانية لنفس الرقم"
+                        }
                         dao.insertIfAbsent(
                             OtpMessageEntity(
                                 id = localId,
@@ -728,12 +741,13 @@ class OtpGatewayEngine(
                                 messageBody = messageBody,
                                 status = OtpStatus.FAILED,
                                 maxRetries = config.maxRetries,
-                                lastError = "تم منع تكرار إرسال نفس رمز التحقق خلال 60 ثانية لنفس الرقم",
+                                lastError = dupReason,
                                 syncedToSupabase = false,
                                 createdAt = now,
                                 updatedAt = now,
                                 messageType = messageType,
-                                recipientName = cleanRecipientName
+                                recipientName = cleanRecipientName,
+                                isUncertainOutcome = dup.isUncertainOutcome
                             )
                         )
                         return null
@@ -929,34 +943,49 @@ class OtpGatewayEngine(
 
         val subId = config.selectedSubscriptionId
         val simLabel = simCardManager.resolveSimLabel(subId)
-
-        dao.update(
-            fresh.copy(
-                status = OtpStatus.SENDING,
-                smsDispatched = true,
-                lastError = null,
-                simSubscriptionId = subId,
-                simLabel = simLabel,
-                updatedAt = now
-            )
+        val attemptId = UUID.randomUUID().toString()
+        val sendingEntity = fresh.copy(
+            status = OtpStatus.SENDING,
+            smsDispatched = true,
+            lastError = null,
+            simSubscriptionId = subId,
+            simLabel = simLabel,
+            attemptId = attemptId,
+            attemptStartedAt = now,
+            isUncertainOutcome = false,
+            updatedAt = now
         )
+
+        dao.update(sendingEntity)
 
         return when (
             val dispatchResult = smsDispatcher.sendSms(
                 localMessageId = fresh.id,
                 destinationE164 = fresh.phoneNormalized,
                 body = fresh.messageBody,
-                subscriptionId = subId
+                subscriptionId = subId,
+                attemptId = attemptId
             )
         ) {
             is ImmediateDispatchResult.DispatchedToModem -> true
             is ImmediateDispatchResult.FailedImmediately -> {
-                applyFailure(
-                    entity = fresh.copy(simSubscriptionId = subId, simLabel = simLabel),
-                    reason = dispatchResult.reasonArabic,
-                    isPermanent = dispatchResult.isPermanent,
-                    now = now
-                )
+                val isOtp = sendingEntity.messageType == SmsMessageType.OTP.name
+                val definitiveUnsent = dispatchResult.isPermanent ||
+                    SmsStatusReceiver.isDefinitiveImmediateUnsentReason(dispatchResult.reasonArabic)
+                if (isOtp && !definitiveUnsent) {
+                    applyUncertainFailure(
+                        entity = sendingEntity,
+                        reason = "${dispatchResult.reasonArabic} — أُوقفت إعادة الإرسال التلقائي لمنع تكرار رمز التحقق.",
+                        now = now
+                    )
+                } else {
+                    applyFailure(
+                        entity = sendingEntity,
+                        reason = dispatchResult.reasonArabic,
+                        isPermanent = dispatchResult.isPermanent,
+                        now = now
+                    )
+                }
                 false
             }
         }
@@ -1019,15 +1048,25 @@ class OtpGatewayEngine(
         messageId: String,
         resultCode: Int,
         errorCode: Int,
-        isLastPart: Boolean
+        isLastPart: Boolean,
+        attemptId: String? = null,
+        requireMatchingAttemptId: Boolean = false
     ) {
         val entity = dao.getById(messageId) ?: return
+        // Strictly ignore stale or mismatched broadcasts from older dispatch attempts
+        if (!isAttemptMatching(entity.attemptId, attemptId, requireMatchingAttemptId)) {
+            return
+        }
         val now = clock()
         if (resultCode == Activity.RESULT_OK) {
-            // Do not overwrite an already-failed SMS part from the same attempt with a later part's RESULT_OK
+            val isSameAttemptUncertain = entity.status == OtpStatus.FAILED &&
+                entity.isUncertainOutcome &&
+                !entity.attemptId.isNullOrBlank() &&
+                entity.attemptId == attemptId
             val timedOutRetry = entity.status == OtpStatus.RETRY_WAIT &&
                 entity.lastError?.contains("انتهت مهلة") == true
-            if (entity.status != OtpStatus.SENDING && !timedOutRetry) {
+            // Do not overwrite an already-failed SMS part from the same attempt with a later part's RESULT_OK
+            if (entity.status != OtpStatus.SENDING && !timedOutRetry && !isSameAttemptUncertain) {
                 return
             }
             if (!isLastPart && entity.status == OtpStatus.SENDING) {
@@ -1037,6 +1076,7 @@ class OtpGatewayEngine(
                 entity.copy(
                     status = OtpStatus.SENT,
                     lastError = null,
+                    isUncertainOutcome = false,
                     sentAt = now,
                     updatedAt = now,
                     nextRetryAt = null,
@@ -1048,7 +1088,17 @@ class OtpGatewayEngine(
             if (entity.status == OtpStatus.SENT) return
             val reason = SmsStatusReceiver.mapResultCodeToArabicError(resultCode, errorCode)
             val permanent = SmsStatusReceiver.isPermanentFailure(resultCode)
-            applyFailure(entity, reason, permanent, now)
+            val isOtp = entity.messageType == SmsMessageType.OTP.name
+            val definitiveUnsent = SmsStatusReceiver.isDefinitiveUnsentFailure(resultCode)
+            if (isOtp && !permanent && !definitiveUnsent) {
+                applyUncertainFailure(
+                    entity = entity,
+                    reason = "$reason — نتيجة غير مؤكدة، تم إيقاف إعادة الإرسال التلقائي لمنع تكرار رمز التحقق.",
+                    now = now
+                )
+            } else {
+                applyFailure(entity, reason, permanent, now)
+            }
         }
 
         if (entity.remoteId != null) {
@@ -1081,15 +1131,35 @@ class OtpGatewayEngine(
         }
     }
 
-    suspend fun handleDeliveredBroadcast(messageId: String, resultCode: Int) {
+    suspend fun handleDeliveredBroadcast(
+        messageId: String,
+        resultCode: Int,
+        attemptId: String? = null,
+        requireMatchingAttemptId: Boolean = false
+    ) {
         if (resultCode != Activity.RESULT_OK) return
         val entity = dao.getById(messageId) ?: return
+        if (!isAttemptMatching(entity.attemptId, attemptId, requireMatchingAttemptId)) {
+            return
+        }
+        val now = clock()
         dao.update(
             entity.copy(
-                deliveredAt = clock(),
-                updatedAt = clock()
+                deliveredAt = now,
+                isUncertainOutcome = false,
+                updatedAt = now
             )
         )
+    }
+
+    private fun isAttemptMatching(
+        currentAttemptId: String?,
+        incomingAttemptId: String?,
+        requireMatchingAttemptId: Boolean
+    ): Boolean {
+        if (currentAttemptId.isNullOrBlank()) return true
+        if (incomingAttemptId.isNullOrBlank()) return !requireMatchingAttemptId
+        return currentAttemptId == incomingAttemptId
     }
 
     suspend fun sendTestSms(
@@ -1109,6 +1179,7 @@ class OtpGatewayEngine(
         }
 
         val id = "test-${UUID.randomUUID()}"
+        val attemptId = UUID.randomUUID().toString()
         val body = PhoneNumberNormalizer.buildMessageBody(
             template = config.smsTemplate,
             otpCode = testCode.ifBlank { "482910" }
@@ -1130,7 +1201,10 @@ class OtpGatewayEngine(
             isTestMessage = true,
             syncedToSupabase = true,
             createdAt = now,
-            updatedAt = now
+            updatedAt = now,
+            attemptId = attemptId,
+            attemptStartedAt = now,
+            isUncertainOutcome = false
         )
         dao.insertIfAbsent(entity)
 
@@ -1139,7 +1213,8 @@ class OtpGatewayEngine(
                 localMessageId = id,
                 destinationE164 = validPhone,
                 body = body,
-                subscriptionId = config.selectedSubscriptionId
+                subscriptionId = config.selectedSubscriptionId,
+                attemptId = attemptId
             )
         ) {
             is ImmediateDispatchResult.DispatchedToModem -> {
@@ -1159,15 +1234,22 @@ class OtpGatewayEngine(
     }
 
     /**
-     * Safely re-queues a FAILED or RETRY_WAIT message while preserving its unique `id`/`remoteId`.
-     * Strictly refuses to retry messages that are already SENT or SENDING to prevent duplicate SMS.
+     * Safely re-queues a FAILED message while preserving its unique `id`/`remoteId`.
+     * Strictly refuses SENT, SENDING, RETRY_WAIT, unauthorized rows, and uncertain-outcome OTPs
+     * unless the operator explicitly confirms [allowUncertainRetry] = true.
      */
-    suspend fun retryMessage(messageId: String): Boolean {
+    suspend fun retryMessage(messageId: String, allowUncertainRetry: Boolean = false): Boolean {
         val entity = dao.getById(messageId) ?: return false
-        if (entity.status == OtpStatus.SENT || entity.status == OtpStatus.SENDING) {
+        if (entity.status == OtpStatus.SENT ||
+            entity.status == OtpStatus.SENDING ||
+            entity.status == OtpStatus.RETRY_WAIT
+        ) {
             return false
         }
         if (entity.lastError?.contains("غير مصرح") == true) {
+            return false
+        }
+        if (entity.isUncertainOutcome && !allowUncertainRetry) {
             return false
         }
         val now = clock()
@@ -1178,6 +1260,9 @@ class OtpGatewayEngine(
                 smsDispatched = false,
                 lastError = null,
                 nextRetryAt = null,
+                attemptId = null,
+                attemptStartedAt = null,
+                isUncertainOutcome = false,
                 updatedAt = now,
                 syncedToSupabase = entity.remoteId == null
             )
@@ -1189,13 +1274,39 @@ class OtpGatewayEngine(
         val staleBefore = now - SENDING_TIMEOUT_MS
         val staleList = dao.getStaleSendingMessages(staleBefore)
         for (item in staleList) {
-            applyFailure(
-                entity = item,
-                reason = "انتهت مهلة تأكيد الإرسال من الشريحة",
-                isPermanent = false,
-                now = now
-            )
+            if (item.messageType == SmsMessageType.OTP.name) {
+                // Prioritize anti-duplication: never auto-retry an OTP whose outcome is uncertain
+                applyUncertainFailure(
+                    entity = item,
+                    reason = "تعذر تأكيد نتيجة الإرسال خلال المهلة (30 ثانية) — تم إيقاف إعادة الإرسال التلقائي لمنع تكرار رمز التحقق. قد تكون الرسالة قد أُرسلت بالفعل عبر الشريحة.",
+                    now = now
+                )
+            } else {
+                applyFailure(
+                    entity = item,
+                    reason = "انتهت مهلة تأكيد الإرسال من الشريحة",
+                    isPermanent = false,
+                    now = now
+                )
+            }
         }
+    }
+
+    private suspend fun applyUncertainFailure(
+        entity: OtpMessageEntity,
+        reason: String,
+        now: Long
+    ) {
+        dao.update(
+            entity.copy(
+                status = OtpStatus.FAILED,
+                lastError = reason,
+                isUncertainOutcome = true,
+                nextRetryAt = null,
+                updatedAt = now,
+                syncedToSupabase = entity.remoteId == null
+            )
+        )
     }
 
     private suspend fun applyFailure(
@@ -1205,7 +1316,13 @@ class OtpGatewayEngine(
         now: Long
     ) {
         val nextRetryCount = entity.retryCount + 1
-        val canRetry = !isPermanent && nextRetryCount <= entity.maxRetries
+        // Cap automatic definitive-unsent retries for OTP to at most 1 retry (2 total attempts)
+        val effectiveMaxRetries = if (entity.messageType == SmsMessageType.OTP.name) {
+            minOf(entity.maxRetries, 1)
+        } else {
+            entity.maxRetries
+        }
+        val canRetry = !isPermanent && nextRetryCount <= effectiveMaxRetries
         if (canRetry) {
             val delayMs = computeBackoffMillis(nextRetryCount)
             dao.update(
@@ -1213,6 +1330,7 @@ class OtpGatewayEngine(
                     status = OtpStatus.RETRY_WAIT,
                     retryCount = nextRetryCount,
                     lastError = reason,
+                    isUncertainOutcome = false,
                     smsDispatched = false,
                     nextRetryAt = now + delayMs,
                     updatedAt = now,
@@ -1223,8 +1341,9 @@ class OtpGatewayEngine(
             dao.update(
                 entity.copy(
                     status = OtpStatus.FAILED,
-                    retryCount = nextRetryCount.coerceAtMost(entity.maxRetries),
+                    retryCount = nextRetryCount.coerceAtMost(effectiveMaxRetries),
                     lastError = reason,
+                    isUncertainOutcome = false,
                     nextRetryAt = null,
                     updatedAt = now,
                     syncedToSupabase = entity.remoteId == null
@@ -1305,7 +1424,9 @@ class OtpGatewayEngine(
                 retryCount = item.retryCount,
                 simLabel = item.simLabel,
                 sentAtIso = sentIso,
-                gatewayToken = gatewayToken
+                gatewayToken = gatewayToken,
+                attemptId = item.attemptId,
+                isUncertain = item.isUncertainOutcome
             )
             if (result.isSuccess) {
                 dao.update(item.copy(syncedToSupabase = true))
@@ -1319,8 +1440,8 @@ class OtpGatewayEngine(
     }
 
     companion object {
-        const val SENDING_TIMEOUT_MS = 20_000L
-        const val OTP_DUPLICATE_WINDOW_MS = 60_000L
+        const val SENDING_TIMEOUT_MS = 30_000L
+        const val OTP_DUPLICATE_WINDOW_MS = 120_000L
 
         fun computeBackoffMillis(attempt: Int): Long {
             return when (attempt) {

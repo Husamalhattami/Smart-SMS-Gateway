@@ -360,6 +360,8 @@ Deno.serve(async (req: Request) => {
     if (action === "report_otp_status" || action === "report_status") {
       const remoteId = typeof body["remoteId"] === "string" ? body["remoteId"].trim().slice(0, 120) : "";
       const status = typeof body["remoteStatus"] === "string" ? body["remoteStatus"].trim() : "";
+      const attemptId = typeof body["attemptId"] === "string" ? body["attemptId"].trim().slice(0, 80) : "";
+      const isUncertain = body["isUncertain"] === true;
 
       if (!remoteId || !ALLOWED_OTP_STATUSES.has(status)) {
         return jsonResponse(
@@ -383,10 +385,23 @@ Deno.serve(async (req: Request) => {
       if (typeof body["simLabel"] === "string" && body["simLabel"].trim()) {
         payload["sim_info"] = body["simLabel"].trim().slice(0, 80);
       }
+      if (attemptId) {
+        payload["attempt_id"] = attemptId;
+      }
+      if (status === "sent") {
+        payload["is_uncertain"] = false;
+      } else if (isUncertain) {
+        payload["is_uncertain"] = true;
+      }
 
       // Never downgrade an already 'sent' OTP row back to processing/retrying/failed
       const guardSent = status === "sent" ? "" : `&${encodeURIComponent(statusCol)}=neq.sent`;
-      const updateUrl = `${basePath}?id=eq.${encodeURIComponent(remoteId)}${guardSent}`;
+      // Reject late callbacks from an older attempt_id when the row already tracks a newer attempt_id
+      const guardAttempt = attemptId
+        ? `&or=(attempt_id.is.null,attempt_id.eq.${encodeURIComponent(attemptId)})`
+        : "";
+      const baseUpdateUrl = `${basePath}?id=eq.${encodeURIComponent(remoteId)}${guardSent}`;
+      const updateUrl = `${baseUpdateUrl}${guardAttempt}`;
       const patchHeaders = {
         ...serviceHeaders,
         "Content-Type": "application/json",
@@ -407,11 +422,14 @@ Deno.serve(async (req: Request) => {
           text.includes("retry_count") ||
           text.includes("error_message") ||
           text.includes("sent_at") ||
-          text.includes("sim_info");
+          text.includes("sim_info") ||
+          text.includes("attempt_id") ||
+          text.includes("is_uncertain");
         if (!missingOptional) {
           return jsonResponse({ code: "OTP_STATUS_ERROR", details: text.slice(0, 200) }, res.status);
         }
-        res = await fetch(updateUrl, {
+        // Fallback omits attempt_id/is_uncertain filter and optional columns if schema hasn't migrated yet
+        res = await fetch(baseUpdateUrl, {
           method: "PATCH",
           headers: patchHeaders,
           body: JSON.stringify({ [statusCol]: status }),
@@ -429,6 +447,8 @@ Deno.serve(async (req: Request) => {
         updated,
         id: remoteId,
         status,
+        ...(attemptId ? { attemptId } : {}),
+        ...(!updated && (attemptId || status !== "sent") ? { staleAttemptOrSent: true } : {}),
       });
     }
 

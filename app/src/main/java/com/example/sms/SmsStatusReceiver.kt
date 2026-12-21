@@ -14,6 +14,7 @@ class SmsStatusReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val messageId = intent.getStringExtra(EXTRA_MESSAGE_ID) ?: return
+        val attemptId = intent.getStringExtra(EXTRA_ATTEMPT_ID)
         val action = intent.action ?: return
         val resultCode = resultCode
         val isLastPart = intent.getBooleanExtra(EXTRA_IS_LAST_PART, true)
@@ -36,13 +37,17 @@ class SmsStatusReceiver : BroadcastReceiver() {
                                 messageId = messageId,
                                 resultCode = resultCode,
                                 errorCode = errorCode,
-                                isLastPart = isLastPart
+                                isLastPart = isLastPart,
+                                attemptId = attemptId,
+                                requireMatchingAttemptId = true
                             )
                         }
                         ACTION_SMS_DELIVERED -> {
                             app.engine.handleDeliveredBroadcast(
                                 messageId = messageId,
-                                resultCode = resultCode
+                                resultCode = resultCode,
+                                attemptId = attemptId,
+                                requireMatchingAttemptId = true
                             )
                         }
                     }
@@ -57,6 +62,7 @@ class SmsStatusReceiver : BroadcastReceiver() {
         const val ACTION_SMS_SENT = "com.example.action.SMS_SENT"
         const val ACTION_SMS_DELIVERED = "com.example.action.SMS_DELIVERED"
         const val EXTRA_MESSAGE_ID = "extra_message_id"
+        const val EXTRA_ATTEMPT_ID = "extra_attempt_id"
         const val EXTRA_IS_LAST_PART = "extra_is_last_part"
         const val EXTRA_PART_INDEX = "extra_part_index"
         const val EXTRA_TOTAL_PARTS = "extra_total_parts"
@@ -148,6 +154,27 @@ class SmsStatusReceiver : BroadcastReceiver() {
                 resultCode == SmsManager.RESULT_RIL_INVALID_SMS_FORMAT ||
                 resultCode == SmsManager.RESULT_RIL_INVALID_SMSC_ADDRESS ||
                 resultCode == SmsManager.RESULT_INVALID_ARGUMENTS
+        }
+
+        /**
+         * Returns true ONLY when Android guarantees the SMS never left the handset radio/modem.
+         * Ambiguous errors (GENERIC_FAILURE, RESULT_CANCELED, MODEM_ERR, NETWORK_ERR, etc.)
+         * return false so OTP messages are NEVER automatically re-sent with duplicate risk.
+         */
+        fun isDefinitiveUnsentFailure(resultCode: Int): Boolean {
+            return isPermanentFailure(resultCode) ||
+                resultCode == SmsManager.RESULT_ERROR_RADIO_OFF ||
+                resultCode == SmsManager.RESULT_ERROR_NO_SERVICE ||
+                resultCode == SmsManager.RESULT_RIL_SIM_ABSENT ||
+                resultCode == SmsManager.RESULT_RIL_RADIO_NOT_AVAILABLE ||
+                resultCode == SmsManager.RESULT_ERROR_LIMIT_EXCEEDED
+        }
+
+        fun isDefinitiveImmediateUnsentReason(reasonArabic: String): Boolean {
+            return reasonArabic.contains("SEND_SMS") ||
+                reasonArabic.contains("فارغ") ||
+                reasonArabic.contains("غير صالحة") ||
+                reasonArabic.contains("لا يدعم إرسال")
         }
     }
 }

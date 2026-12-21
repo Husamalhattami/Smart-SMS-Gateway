@@ -22,7 +22,8 @@ interface SmsDispatcher {
         localMessageId: String,
         destinationE164: String,
         body: String,
-        subscriptionId: Int
+        subscriptionId: Int,
+        attemptId: String = ""
     ): ImmediateDispatchResult
 }
 
@@ -39,7 +40,8 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
         localMessageId: String,
         destinationE164: String,
         body: String,
-        subscriptionId: Int
+        subscriptionId: Int,
+        attemptId: String
     ): ImmediateDispatchResult {
         if (!hasSendSmsPermission()) {
             return ImmediateDispatchResult.FailedImmediately(
@@ -78,6 +80,7 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
             if (parts.size <= 1) {
                 val sentIntent = buildStatusPendingIntent(
                     localMessageId = localMessageId,
+                    attemptId = attemptId,
                     action = SmsStatusReceiver.ACTION_SMS_SENT,
                     partIndex = 0,
                     totalParts = 1,
@@ -86,6 +89,7 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
                 )
                 val deliveredIntent = buildStatusPendingIntent(
                     localMessageId = localMessageId,
+                    attemptId = attemptId,
                     action = SmsStatusReceiver.ACTION_SMS_DELIVERED,
                     partIndex = 0,
                     totalParts = 1,
@@ -107,6 +111,7 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
                     sentIntents.add(
                         buildStatusPendingIntent(
                             localMessageId = localMessageId,
+                            attemptId = attemptId,
                             action = SmsStatusReceiver.ACTION_SMS_SENT,
                             partIndex = index,
                             totalParts = parts.size,
@@ -117,6 +122,7 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
                     deliveredIntents.add(
                         buildStatusPendingIntent(
                             localMessageId = localMessageId,
+                            attemptId = attemptId,
                             action = SmsStatusReceiver.ACTION_SMS_DELIVERED,
                             partIndex = index,
                             totalParts = parts.size,
@@ -159,6 +165,7 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
 
     private fun buildStatusPendingIntent(
         localMessageId: String,
+        attemptId: String,
         action: String,
         partIndex: Int,
         totalParts: Int,
@@ -166,10 +173,12 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
         flags: Int
     ): PendingIntent {
         val kind = if (action == SmsStatusReceiver.ACTION_SMS_SENT) "sent" else "delivered"
+        val safeAttemptSegment = attemptId.ifBlank { "default" }
         val uniqueUri = Uri.Builder()
             .scheme("sms-gateway")
             .authority("status")
             .appendPath(localMessageId)
+            .appendPath(safeAttemptSegment)
             .appendPath(kind)
             .appendPath(partIndex.toString())
             .build()
@@ -177,6 +186,7 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
             this.action = action
             data = uniqueUri
             putExtra(SmsStatusReceiver.EXTRA_MESSAGE_ID, localMessageId)
+            putExtra(SmsStatusReceiver.EXTRA_ATTEMPT_ID, attemptId)
             putExtra(SmsStatusReceiver.EXTRA_IS_LAST_PART, isLastPart)
             putExtra(SmsStatusReceiver.EXTRA_PART_INDEX, partIndex)
             putExtra(SmsStatusReceiver.EXTRA_TOTAL_PARTS, totalParts)

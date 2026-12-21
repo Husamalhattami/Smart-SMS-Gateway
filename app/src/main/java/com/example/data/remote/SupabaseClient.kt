@@ -693,7 +693,9 @@ class SupabaseClient(
         retryCount: Int,
         simLabel: String?,
         sentAtIso: String?,
-        gatewayToken: String = ""
+        gatewayToken: String = "",
+        attemptId: String? = null,
+        isUncertain: Boolean = false
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val cleanToken = gatewayToken.trim()
         if (config.useEdgeFunctionForSubscribers && cleanToken.isNotBlank() &&
@@ -715,6 +717,8 @@ class SupabaseClient(
                     put("errorMessage", errorMessage)
                     if (sentAtIso != null) put("sentAtIso", sentAtIso)
                     if (simLabel != null) put("simLabel", simLabel)
+                    if (!attemptId.isNullOrBlank()) put("attemptId", attemptId)
+                    if (isUncertain) put("isUncertain", true)
                 }
             )
             if (dedicatedReport.isSuccess) {
@@ -774,6 +778,8 @@ class SupabaseClient(
             put("error_message", errorMessage)
             if (sentAtIso != null) put("sent_at", sentAtIso)
             if (simLabel != null) put("sim_info", simLabel)
+            if (!attemptId.isNullOrBlank()) put("attempt_id", attemptId)
+            if (isUncertain) put("is_uncertain", true)
         }
         val firstAttempt = patchRow(
             config = config,
@@ -800,7 +806,9 @@ class SupabaseClient(
             firstErr.contains("retry_count", ignoreCase = true) ||
             firstErr.contains("error_message", ignoreCase = true) ||
             firstErr.contains("sent_at", ignoreCase = true) ||
-            firstErr.contains("sim_info", ignoreCase = true)
+            firstErr.contains("sim_info", ignoreCase = true) ||
+            firstErr.contains("attempt_id", ignoreCase = true) ||
+            firstErr.contains("is_uncertain", ignoreCase = true)
         if (!canTryMinimal) {
             return@withContext Result.failure(firstAttempt.exceptionOrNull()!!)
         }

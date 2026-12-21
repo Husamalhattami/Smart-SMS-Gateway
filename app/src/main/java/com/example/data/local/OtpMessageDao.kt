@@ -80,7 +80,10 @@ interface OtpMessageDao {
         WHERE messageType = 'OTP'
           AND phoneNormalized = :phoneNormalized
           AND otpCode = :otpCode
-          AND status IN ('SENT', 'SENDING', 'PENDING')
+          AND (
+              status IN ('SENT', 'SENDING', 'PENDING', 'RETRY_WAIT')
+              OR (status = 'FAILED' AND isUncertainOutcome = 1)
+          )
           AND createdAt >= :sinceMillis
         LIMIT 1
         """

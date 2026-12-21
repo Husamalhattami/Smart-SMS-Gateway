@@ -11,11 +11,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
 private val LightColorScheme = lightColorScheme(
-    primary = TealPrimary,
+    primary = CobaltPrimary,
     onPrimary = Color.White,
-    primaryContainer = TealContainerLight,
-    onPrimaryContainer = OnTealContainerLight,
-    secondary = EmeraldAccent,
+    primaryContainer = CobaltContainerLight,
+    onPrimaryContainer = OnCobaltContainerLight,
+    secondary = SignalEmerald,
     onSecondary = Color.White,
     secondaryContainer = EmeraldContainerLight,
     onSecondaryContainer = OnEmeraldContainerLight,
@@ -37,20 +37,20 @@ private val LightColorScheme = lightColorScheme(
 )
 
 private val DarkColorScheme = darkColorScheme(
-    primary = TealPrimaryLight,
-    onPrimary = TealPrimaryDark,
-    primaryContainer = TealContainerDark,
-    onPrimaryContainer = OnTealContainerDark,
-    secondary = EmeraldVibrant,
-    onSecondary = OnEmeraldContainerLight,
+    primary = CobaltPrimaryLight,
+    onPrimary = ObsidianInk,
+    primaryContainer = CobaltContainerDark,
+    onPrimaryContainer = OnCobaltContainerDark,
+    secondary = Color(0xFF34D399),
+    onSecondary = Color(0xFF022C22),
     secondaryContainer = EmeraldContainerDark,
     onSecondaryContainer = OnEmeraldContainerDark,
-    tertiary = AmberWarning,
-    onTertiary = Color.Black,
+    tertiary = Color(0xFFFBBF24),
+    onTertiary = Color(0xFF271700),
     tertiaryContainer = AmberContainerDark,
     onTertiaryContainer = OnAmberContainerDark,
-    error = Color(0xFFF87171),
-    onError = Color(0xFF450A0A),
+    error = Color(0xFFFB7185),
+    onError = Color(0xFF4C0519),
     errorContainer = CrimsonContainerDark,
     onErrorContainer = OnCrimsonContainerDark,
     background = SurfaceBgDark,
@@ -63,10 +63,10 @@ private val DarkColorScheme = darkColorScheme(
 )
 
 val AppShapes = Shapes(
-    small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(22.dp),
-    extraLarge = RoundedCornerShape(28.dp)
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(18.dp),
+    large = RoundedCornerShape(24.dp),
+    extraLarge = RoundedCornerShape(30.dp)
 )
 
 @Composable

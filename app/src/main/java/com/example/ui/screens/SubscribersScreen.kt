@@ -40,7 +40,10 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -73,10 +76,10 @@ import com.example.ui.ExpiryWindowFilter
 import com.example.ui.SubscriberStatusFilter
 import com.example.ui.SubscribersUiState
 import com.example.ui.theme.AmberWarning
+import com.example.ui.theme.CobaltPrimary
 import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.EmeraldVibrant
 import com.example.ui.theme.JetBrainsMonoFamily
-import com.example.ui.theme.TealPrimary
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -126,20 +129,44 @@ fun SubscribersScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "مشتركو حساب العامل الذكي",
-                                style = MaterialTheme.typography.titleLarge
-                            )
-                            if (state.lastFetchedAt > 0L) {
-                                val t = remember(state.lastFetchedAt) {
-                                    SimpleDateFormat("hh:mm a", Locale("ar")).format(Date(state.lastFetchedAt))
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Surface(
+                                modifier = Modifier.size(40.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                color = CobaltPrimary.copy(alpha = 0.12f),
+                                border = BorderStroke(1.dp, CobaltPrimary.copy(alpha = 0.25f))
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.People,
+                                        contentDescription = null,
+                                        tint = CobaltPrimary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
                                 }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "آخر جلب ($t): ${state.profilesCount} ملف • ${state.subscriptionsCount} اشتراك • ${state.plansCount} باقة",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    text = "مشتركو حساب العامل الذكي",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
+                                if (state.lastFetchedAt > 0L) {
+                                    val t = remember(state.lastFetchedAt) {
+                                        SimpleDateFormat("hh:mm a", Locale("ar")).format(Date(state.lastFetchedAt))
+                                    }
+                                    Text(
+                                        text = "آخر جلب ($t): ${state.profilesCount} ملف • ${state.subscriptionsCount} اشتراك • ${state.plansCount} باقة",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         }
                         FilledTonalButton(
@@ -324,6 +351,17 @@ fun SubscribersScreen(
                                 selected = state.statusFilter == filter,
                                 onClick = { onStatusFilterChanged(filter) },
                                 label = { Text(filter.labelArabic) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = CobaltPrimary.copy(alpha = 0.14f),
+                                    selectedLabelColor = CobaltPrimary,
+                                    selectedLeadingIconColor = CobaltPrimary
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = state.statusFilter == filter,
+                                    selectedBorderColor = CobaltPrimary.copy(alpha = 0.5f),
+                                    borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                                ),
                                 modifier = Modifier
                                     .height(48.dp)
                                     .testTag("sub_status_filter_${filter.name.lowercase()}")
@@ -350,6 +388,17 @@ fun SubscribersScreen(
                                 selected = state.expiryWindowFilter == win,
                                 onClick = { onWindowFilterChanged(win) },
                                 label = { Text(win.labelArabic) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = CobaltPrimary.copy(alpha = 0.14f),
+                                    selectedLabelColor = CobaltPrimary,
+                                    selectedLeadingIconColor = CobaltPrimary
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = state.expiryWindowFilter == win,
+                                    selectedBorderColor = CobaltPrimary.copy(alpha = 0.5f),
+                                    borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                                ),
                                 modifier = Modifier
                                     .height(48.dp)
                                     .testTag("sub_window_filter_${win.name.lowercase()}")
@@ -400,19 +449,27 @@ fun SubscribersScreen(
                             .widthIn(max = 680.dp),
                         color = MaterialTheme.colorScheme.surface,
                         shape = RoundedCornerShape(20.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
                     ) {
                         Column(
                             modifier = Modifier.padding(28.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.People,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f),
-                                modifier = Modifier.size(40.dp)
-                            )
+                            Surface(
+                                modifier = Modifier.size(56.dp),
+                                shape = CircleShape,
+                                color = CobaltPrimary.copy(alpha = 0.1f)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.People,
+                                        contentDescription = null,
+                                        tint = CobaltPrimary,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                }
+                            }
                             Text(
                                 text = if (state.subscribers.isEmpty()) {
                                     "لا توجد بيانات مشتركين محمّلة بعد"
@@ -539,7 +596,7 @@ private fun SubscriberStatsGrid(stats: SubscriberStats) {
             label = "الإجمالي",
             count = stats.total,
             icon = Icons.Default.People,
-            accent = TealPrimary,
+            accent = CobaltPrimary,
             modifier = Modifier.weight(1f)
         )
         MiniStatPill(
@@ -576,30 +633,38 @@ private fun MiniStatPill(
 ) {
     Surface(
         modifier = modifier,
-        color = accent.copy(alpha = 0.1f),
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.25f))
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
     ) {
-        Column(
-            modifier = Modifier.padding(10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Icon(icon, contentDescription = label, tint = accent, modifier = Modifier.size(18.dp))
-            Text(
-                text = count.toString(),
-                style = MaterialTheme.typography.titleMedium.copy(
-                    fontFamily = JetBrainsMonoFamily,
-                    fontWeight = FontWeight.Bold
-                ),
-                color = MaterialTheme.colorScheme.onSurface
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .background(accent)
             )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1
-            )
+            Column(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(icon, contentDescription = label, tint = accent, modifier = Modifier.size(18.dp))
+                Text(
+                    text = count.toString(),
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
         }
     }
 }
@@ -639,8 +704,8 @@ private fun SubscriberCard(
         ),
         shape = RoundedCornerShape(18.dp),
         border = BorderStroke(
-            width = 1.dp,
-            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) CobaltPrimary else MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
         )
     ) {
         Column(

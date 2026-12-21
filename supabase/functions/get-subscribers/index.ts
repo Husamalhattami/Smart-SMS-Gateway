@@ -558,7 +558,9 @@ Deno.serve(async (req: Request) => {
       if (typeof body["sentAtIso"] === "string" && body["sentAtIso"].trim()) payload["sent_at"] = body["sentAtIso"].trim();
       if (typeof body["simLabel"] === "string" && body["simLabel"].trim()) payload["sim_info"] = body["simLabel"].trim().slice(0, 80);
 
-      const url = `${supabaseUrl}/rest/v1/${encodeURIComponent(queueTable)}?id=eq.${encodeURIComponent(remoteId)}`;
+      // Never downgrade an already 'sent' row back to processing/retrying/failed
+      const guardSent = status === "sent" ? "" : `&${encodeURIComponent(statusCol)}=neq.sent`;
+      const url = `${supabaseUrl}/rest/v1/${encodeURIComponent(queueTable)}?id=eq.${encodeURIComponent(remoteId)}${guardSent}`;
       const res = await fetch(url, {
         method: "PATCH",
         headers: {

@@ -512,18 +512,18 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun retryMessage(id: String) {
+    fun retryMessage(id: String, allowUncertainRetry: Boolean = false) {
         viewModelScope.launch {
-            val queued = engine.retryMessage(id)
+            val queued = engine.retryMessage(id, allowUncertainRetry = allowUncertainRetry)
             if (queued) {
                 if (uiState.value.isServiceRunning) {
                     OtpGatewayService.syncNow(app)
                 } else {
                     engine.runCycle()
                 }
-                _snackbarEvents.emit("تمت إعادة جدولة الرسالة للإرسال الفوري دون تكرار")
+                _snackbarEvents.emit("تمت إعادة جدولة الرسالة للإرسال بمحاولة جديدة مستقلة")
             } else {
-                _snackbarEvents.emit("لا يمكن إعادة إرسال رسالة تم إرسالها أو يجري إرسالها حالياً")
+                _snackbarEvents.emit("تم إيقاف إعادة الإرسال لحماية المستخدم من تكرار رمز التحقق")
             }
         }
     }
@@ -571,12 +571,19 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
               error_message text,
               gateway_id text,
               sim_info text,
+              attempt_id text,
+              is_uncertain boolean NOT NULL DEFAULT false,
+              idempotency_key text,
               created_at timestamptz NOT NULL DEFAULT now(),
               sent_at timestamptz
             );
 
             CREATE INDEX IF NOT EXISTS idx_otp_requests_status_created
               ON public.otp_requests (status, created_at ASC);
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_otp_requests_idempotency_key
+              ON public.otp_requests (idempotency_key)
+              WHERE idempotency_key IS NOT NULL;
         """.trimIndent()
     }
 }

@@ -601,6 +601,21 @@ class SubscribersAndCampaignsRobolectricTest {
             isLastPart = true
         )
         assertEquals(1, db.campaignDao().observeCampaignSummaries().first().first().sentCount)
+        prefs.updateSubscribersSettings(
+            profilesTableName = "profiles",
+            subscriptionsTableName = "subscriptions",
+            plansTableName = "subscription_plans",
+            nameColumn = "display_name",
+            phoneColumn = "phone",
+            planColumn = "name",
+            startDateColumn = "starts_at",
+            endDateColumn = "ends_at",
+            statusColumn = "status",
+            optOutColumn = "marketing_opt_out",
+            renewalTemplate = GatewayConfig.DEFAULT_RENEWAL_TEMPLATE,
+            edgeFunctionName = "get-subscribers",
+            useEdgeFunctionForSubscribers = true
+        )
     }
 
     @Test
@@ -706,7 +721,7 @@ class SubscribersAndCampaignsRobolectricTest {
         helper.writableDatabase.close()
 
         val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
+            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4)
             .allowMainThreadQueries()
             .build()
 

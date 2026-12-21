@@ -874,7 +874,7 @@ class OtpGatewayEngineRobolectricTest {
     }
 
     @Test
-    fun `stale SENDING timeout after 45s transitions to RETRY_WAIT and reports retrying reason to Supabase`() = runTest {
+    fun `stale SENDING timeout after 30s transitions OTP to FAILED uncertain without auto-retry and reports failed to Supabase`() = runTest {
         prefs.updateConnectionSettings(
             supabaseUrl = "https://demo-project.supabase.co",
             tableName = "otp_requests",
@@ -890,17 +890,24 @@ class OtpGatewayEngineRobolectricTest {
 
         val cycle1 = engine.runCycle()
         assertEquals(1, cycle1.dispatchedCount)
-        assertEquals(OtpStatus.SENDING, db.otpMessageDao().getByRemoteId("req-101")!!.status)
+        val sending = db.otpMessageDao().getByRemoteId("req-101")!!
+        assertEquals(OtpStatus.SENDING, sending.status)
+        assertNotNull("Expected attemptId to be assigned on dispatch", sending.attemptId)
 
-        // Advance clock past SENDING_TIMEOUT_MS (45_000L)
-        fakeClock.addAndGet(46_000L)
+        // Advance clock past SENDING_TIMEOUT_MS (30_000L)
+        fakeClock.addAndGet(31_000L)
         val cycle2 = engine.runCycle()
         assertTrue("Expected timeout status synced to Supabase", cycle2.syncedStatusesCount >= 1)
         val recovered = db.otpMessageDao().getByRemoteId("req-101")!!
-        assertEquals(OtpStatus.RETRY_WAIT, recovered.status)
-        assertEquals(1, recovered.retryCount)
+        assertEquals(OtpStatus.FAILED, recovered.status)
+        assertTrue("Expected isUncertainOutcome=true on OTP timeout", recovered.isUncertainOutcome)
+        assertEquals("OTP timeout must not auto-retry", 0, recovered.retryCount)
         assertTrue(recovered.lastError.orEmpty().contains("مهلة"))
-        assertTrue(interceptor.statusUpdates.any { it.contains("\"retrying\"") && it.contains("مهلة") })
+        assertTrue(interceptor.statusUpdates.any { it.contains("\"failed\"") && it.contains("مهلة") })
+
+        // Subsequent cycle must NOT re-dispatch the uncertain OTP
+        val cycle3 = engine.runCycle()
+        assertEquals(0, cycle3.dispatchedCount)
     }
 
     @Test
@@ -947,7 +954,8 @@ class OtpGatewayEngineRobolectricTest {
                 localMessageId: String,
                 destinationE164: String,
                 body: String,
-                subscriptionId: Int
+                subscriptionId: Int,
+                attemptId: String
             ): ImmediateDispatchResult {
                 events.add("dispatch:$localMessageId")
                 dispatchTimes.add(System.currentTimeMillis())
@@ -1084,7 +1092,8 @@ class OtpGatewayEngineRobolectricTest {
                 localMessageId: String,
                 destinationE164: String,
                 body: String,
-                subscriptionId: Int
+                subscriptionId: Int,
+                attemptId: String
             ): ImmediateDispatchResult {
                 dispatchedCalls++
                 return ImmediateDispatchResult.DispatchedToModem
@@ -1130,7 +1139,7 @@ class OtpGatewayEngineRobolectricTest {
 
         val second = db.otpMessageDao().getByRemoteId("dup-b")!!
         assertEquals(OtpStatus.FAILED, second.status)
-        assertTrue(second.lastError.orEmpty().contains("60 ثانية"))
+        assertTrue(second.lastError.orEmpty().contains("120 ثانية"))
     }
 
     @Test
@@ -1240,7 +1249,7 @@ class OtpGatewayEngineRobolectricTest {
     }
 
     @Test
-    fun `stale SENDING timeout triggers at 20s and smart service poll delay stays tight`() = runTest {
+    fun `stale SENDING timeout triggers at 30s without retry and smart service poll delay stays tight`() = runTest {
         prefs.updateConnectionSettings(
             supabaseUrl = "https://demo-project.supabase.co",
             tableName = "otp_requests",
@@ -1257,12 +1266,19 @@ class OtpGatewayEngineRobolectricTest {
         engine.runCycle()
         assertEquals(OtpStatus.SENDING, db.otpMessageDao().getByRemoteId("req-101")!!.status)
 
+        // At 21s, still within 30s timeout -> must stay SENDING
         fakeClock.addAndGet(21_000L)
         engine.runCycle()
+        assertEquals(OtpStatus.SENDING, db.otpMessageDao().getByRemoteId("req-101")!!.status)
+
+        // Past 30s timeout -> FAILED with isUncertainOutcome=true, 0 retries
+        fakeClock.addAndGet(10_000L)
+        engine.runCycle()
         val recovered = db.otpMessageDao().getByRemoteId("req-101")!!
-        assertEquals(OtpStatus.RETRY_WAIT, recovered.status)
-        assertEquals(1, recovered.retryCount)
-        assertTrue(interceptor.statusUpdates.any { it.contains("\"retrying\"") && it.contains("مهلة") })
+        assertEquals(OtpStatus.FAILED, recovered.status)
+        assertTrue(recovered.isUncertainOutcome)
+        assertEquals(0, recovered.retryCount)
+        assertTrue(interceptor.statusUpdates.any { it.contains("\"failed\"") && it.contains("مهلة") })
 
         val now = 10_000L
         assertEquals(3_000L, OtpGatewayService.computeNextPollDelayMs(0, null, now, 3))
@@ -1270,5 +1286,409 @@ class OtpGatewayEngineRobolectricTest {
         assertEquals(1_000L, OtpGatewayService.computeNextPollDelayMs(1, now + 5_000L, now, 10))
         assertEquals(400L, OtpGatewayService.computeNextPollDelayMs(1, now - 100L, now, 10))
         assertEquals(2_000L, OtpGatewayService.computeNextPollDelayMs(0, null, now, 1))
+    }
+
+    @Test
+    fun `unique attempt_id is generated per dispatch and passed to dispatcher`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 3,
+            maxRetries = 1,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        val capturedAttemptIds = mutableListOf<String>()
+        val capturingDispatcher = object : SmsDispatcher {
+            override fun hasSendSmsPermission(): Boolean = true
+            override fun sendSms(
+                localMessageId: String,
+                destinationE164: String,
+                body: String,
+                subscriptionId: Int,
+                attemptId: String
+            ): ImmediateDispatchResult {
+                capturedAttemptIds.add(attemptId)
+                return ImmediateDispatchResult.DispatchedToModem
+            }
+        }
+
+        val testEngine = OtpGatewayEngine(
+            dao = db.otpMessageDao(),
+            preferences = prefs,
+            secretStorage = FakeSecretStorage("valid-test-key"),
+            supabaseClient = SupabaseClient(OkHttpClient.Builder().addInterceptor(interceptor).build()),
+            smsDispatcher = capturingDispatcher,
+            simCardManager = SimCardManager(context),
+            clock = { fakeClock.get() }
+        )
+
+        testEngine.runCycle()
+        assertEquals(1, capturedAttemptIds.size)
+        val firstAttempt = capturedAttemptIds[0]
+        assertTrue("attempt_id must be non-blank", firstAttempt.isNotBlank())
+        assertEquals(firstAttempt, db.otpMessageDao().getByRemoteId("req-101")!!.attemptId)
+
+        // Definitive pre-send failure -> retry allowed once -> second attempt gets a new unique attempt_id
+        testEngine.handleSentBroadcast(
+            messageId = "remote-req-101",
+            resultCode = SmsManager.RESULT_ERROR_NO_SERVICE,
+            errorCode = 0,
+            isLastPart = true,
+            attemptId = firstAttempt,
+            requireMatchingAttemptId = true
+        )
+        fakeClock.addAndGet(35_000L)
+        testEngine.runCycle()
+
+        assertEquals(2, capturedAttemptIds.size)
+        val secondAttempt = capturedAttemptIds[1]
+        assertTrue(secondAttempt.isNotBlank())
+        assertFalse("Each dispatch attempt must use a distinct attempt_id", firstAttempt == secondAttempt)
+        assertEquals(secondAttempt, db.otpMessageDao().getByRemoteId("req-101")!!.attemptId)
+    }
+
+    @Test
+    fun `stale callback from old attempt_id is ignored when requireMatchingAttemptId is true`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 3,
+            maxRetries = 1,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        engine.runCycle()
+        val activeAttempt = db.otpMessageDao().getByRemoteId("req-101")!!.attemptId!!
+
+        // Stale RESULT_OK from an old attempt_id must NOT flip state to SENT
+        engine.handleSentBroadcast(
+            messageId = "remote-req-101",
+            resultCode = Activity.RESULT_OK,
+            errorCode = -1,
+            isLastPart = true,
+            attemptId = "old-attempt-xyz",
+            requireMatchingAttemptId = true
+        )
+        assertEquals(OtpStatus.SENDING, db.otpMessageDao().getByRemoteId("req-101")!!.status)
+
+        // Stale NO_SERVICE failure from an old attempt_id must NOT flip state to RETRY_WAIT
+        engine.handleSentBroadcast(
+            messageId = "remote-req-101",
+            resultCode = SmsManager.RESULT_ERROR_NO_SERVICE,
+            errorCode = 0,
+            isLastPart = true,
+            attemptId = "old-attempt-xyz",
+            requireMatchingAttemptId = true
+        )
+        assertEquals(OtpStatus.SENDING, db.otpMessageDao().getByRemoteId("req-101")!!.status)
+
+        // Matching attempt_id callback DOES transition to SENT
+        engine.handleSentBroadcast(
+            messageId = "remote-req-101",
+            resultCode = Activity.RESULT_OK,
+            errorCode = -1,
+            isLastPart = true,
+            attemptId = activeAttempt,
+            requireMatchingAttemptId = true
+        )
+        assertEquals(OtpStatus.SENT, db.otpMessageDao().getByRemoteId("req-101")!!.status)
+    }
+
+    @Test
+    fun `missing attempt_id callback is rejected when entity has attempt_id and requireMatchingAttemptId is true`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 3,
+            maxRetries = 1,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        engine.runCycle()
+        assertNotNull(db.otpMessageDao().getByRemoteId("req-101")!!.attemptId)
+
+        engine.handleSentBroadcast(
+            messageId = "remote-req-101",
+            resultCode = Activity.RESULT_OK,
+            errorCode = -1,
+            isLastPart = true,
+            attemptId = null,
+            requireMatchingAttemptId = true
+        )
+        assertEquals(OtpStatus.SENDING, db.otpMessageDao().getByRemoteId("req-101")!!.status)
+    }
+
+    @Test
+    fun `same attempt late RESULT_OK upgrades uncertain timeout failure to SENT`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 3,
+            maxRetries = 1,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        engine.runCycle()
+        val attemptId = db.otpMessageDao().getByRemoteId("req-101")!!.attemptId!!
+
+        // Timeout marks message FAILED + isUncertainOutcome = true
+        fakeClock.addAndGet(31_000L)
+        engine.runCycle()
+        val uncertain = db.otpMessageDao().getByRemoteId("req-101")!!
+        assertEquals(OtpStatus.FAILED, uncertain.status)
+        assertTrue(uncertain.isUncertainOutcome)
+
+        // Late RESULT_OK with SAME attempt_id upgrades it to SENT and clears isUncertainOutcome
+        engine.handleSentBroadcast(
+            messageId = "remote-req-101",
+            resultCode = Activity.RESULT_OK,
+            errorCode = -1,
+            isLastPart = true,
+            attemptId = attemptId,
+            requireMatchingAttemptId = true
+        )
+        val recovered = db.otpMessageDao().getByRemoteId("req-101")!!
+        assertEquals(OtpStatus.SENT, recovered.status)
+        assertFalse(recovered.isUncertainOutcome)
+        assertTrue(interceptor.statusUpdates.any { it.contains("\"sent\"") })
+    }
+
+    @Test
+    fun `ambiguous OTP failures stop auto-retry and mark isUncertainOutcome`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 3,
+            maxRetries = 3,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        engine.runCycle()
+        val attemptId = db.otpMessageDao().getByRemoteId("req-101")!!.attemptId!!
+
+        engine.handleSentBroadcast(
+            messageId = "remote-req-101",
+            resultCode = SmsManager.RESULT_ERROR_GENERIC_FAILURE,
+            errorCode = 21,
+            isLastPart = true,
+            attemptId = attemptId,
+            requireMatchingAttemptId = true
+        )
+        val failed = db.otpMessageDao().getByRemoteId("req-101")!!
+        assertEquals(OtpStatus.FAILED, failed.status)
+        assertTrue("GENERIC_FAILURE on OTP must set isUncertainOutcome=true", failed.isUncertainOutcome)
+        assertEquals("GENERIC_FAILURE on OTP must not auto-retry", 0, failed.retryCount)
+    }
+
+    @Test
+    fun `duplicate OTP guard blocks identical request when earlier OTP is in RETRY_WAIT or uncertain FAILED`() = runTest {
+        val dao = db.otpMessageDao()
+        val now = fakeClock.get()
+
+        // Case 1: earlier OTP is in RETRY_WAIT within 120s window
+        dao.insertIfAbsent(
+            OtpMessageEntity(
+                id = "local-rw",
+                remoteId = "rw-1",
+                phoneRaw = "771234567",
+                phoneNormalized = "+967771234567",
+                otpCode = "112233",
+                messageBody = "رمز: 112233",
+                status = OtpStatus.RETRY_WAIT,
+                createdAt = now - 30_000L,
+                updatedAt = now - 30_000L,
+                messageType = SmsMessageType.OTP.name
+            )
+        )
+        val foundRetryWait = dao.findRecentDuplicateOtp("+967771234567", "112233", now - 120_000L)
+        assertNotNull("RETRY_WAIT must block duplicate OTP within 120s", foundRetryWait)
+
+        // Case 2: earlier OTP is FAILED with isUncertainOutcome = true within 120s window
+        dao.insertIfAbsent(
+            OtpMessageEntity(
+                id = "local-unc",
+                remoteId = "unc-1",
+                phoneRaw = "772223334",
+                phoneNormalized = "+967772223334",
+                otpCode = "445566",
+                messageBody = "رمز: 445566",
+                status = OtpStatus.FAILED,
+                isUncertainOutcome = true,
+                createdAt = now - 40_000L,
+                updatedAt = now - 40_000L,
+                messageType = SmsMessageType.OTP.name
+            )
+        )
+        val foundUncertain = dao.findRecentDuplicateOtp("+967772223334", "445566", now - 120_000L)
+        assertNotNull("FAILED(isUncertainOutcome=true) must block duplicate OTP within 120s", foundUncertain)
+
+        // Case 3: earlier OTP is definitive FAILED (isUncertainOutcome = false) -> allowed to replace
+        dao.insertIfAbsent(
+            OtpMessageEntity(
+                id = "local-def",
+                remoteId = "def-1",
+                phoneRaw = "773334445",
+                phoneNormalized = "+967773334445",
+                otpCode = "778899",
+                messageBody = "رمز: 778899",
+                status = OtpStatus.FAILED,
+                isUncertainOutcome = false,
+                createdAt = now - 40_000L,
+                updatedAt = now - 40_000L,
+                messageType = SmsMessageType.OTP.name
+            )
+        )
+        val foundDefinitive = dao.findRecentDuplicateOtp("+967773334445", "778899", now - 120_000L)
+        assertEquals("Definitive unsent FAILED should not block a fresh OTP", null, foundDefinitive)
+    }
+
+    @Test
+    fun `rapid repeated OTP requests dispatch only once`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 3,
+            maxRetries = 1,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        var dispatched = 0
+        val countingDispatcher = object : SmsDispatcher {
+            override fun hasSendSmsPermission(): Boolean = true
+            override fun sendSms(
+                localMessageId: String,
+                destinationE164: String,
+                body: String,
+                subscriptionId: Int,
+                attemptId: String
+            ): ImmediateDispatchResult {
+                dispatched++
+                return ImmediateDispatchResult.DispatchedToModem
+            }
+        }
+
+        val okHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val body = when {
+                req.method == "GET" && url.contains("status=eq.pending") ->
+                    """[
+                        {"id":"tap-1","phone":"775556667","otp_code":"909090","status":"pending"},
+                        {"id":"tap-2","phone":"775556667","otp_code":"909090","status":"pending"},
+                        {"id":"tap-3","phone":"0775556667","otp_code":"909090","status":"pending"}
+                    ]"""
+                req.method == "PATCH" && url.contains("status=eq.pending") ->
+                    """[{"id":"ok","status":"processing"}]"""
+                else -> """[{"id":"ok"}]"""
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+
+        val testEngine = OtpGatewayEngine(
+            dao = db.otpMessageDao(),
+            preferences = prefs,
+            secretStorage = FakeSecretStorage("valid-test-key"),
+            supabaseClient = SupabaseClient(okHttp),
+            smsDispatcher = countingDispatcher,
+            simCardManager = SimCardManager(context),
+            clock = { fakeClock.get() }
+        )
+
+        val summary = testEngine.runCycle()
+        assertEquals(3, summary.fetchedCount)
+        assertEquals("Triple-tap rapid OTP requests must only dispatch once", 1, dispatched)
+        assertEquals(1, summary.dispatchedCount)
+    }
+
+    @Test
+    fun `manual retryMessage blocks uncertain OTP unless allowUncertainRetry is true`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 3,
+            maxRetries = 1,
+            smsTemplate = "رمز التحقق: {code}",
+            autoStartOnBoot = true
+        )
+
+        engine.runCycle()
+        fakeClock.addAndGet(31_000L)
+        engine.runCycle()
+
+        val uncertain = db.otpMessageDao().getByRemoteId("req-101")!!
+        assertEquals(OtpStatus.FAILED, uncertain.status)
+        assertTrue(uncertain.isUncertainOutcome)
+
+        // Calling retryMessage without explicit confirmation MUST be blocked
+        engine.retryMessage(uncertain.id, allowUncertainRetry = false)
+        val stillBlocked = db.otpMessageDao().getByRemoteId("req-101")!!
+        assertEquals(OtpStatus.FAILED, stillBlocked.status)
+        assertTrue(stillBlocked.isUncertainOutcome)
+
+        // Calling retryMessage WITH explicit confirmation re-queues and clears old attempt state
+        engine.retryMessage(uncertain.id, allowUncertainRetry = true)
+        val requeued = db.otpMessageDao().getByRemoteId("req-101")!!
+        assertEquals(OtpStatus.PENDING, requeued.status)
+        assertFalse(requeued.isUncertainOutcome)
+        assertEquals(null, requeued.attemptId)
+        assertEquals(null, requeued.attemptStartedAt)
+    }
+
+    @Test
+    fun `definitive unsent classification and uncertain status UI presentation match contract`() {
+        assertTrue(SmsStatusReceiver.isDefinitiveUnsentFailure(SmsManager.RESULT_ERROR_NO_SERVICE))
+        assertTrue(SmsStatusReceiver.isDefinitiveUnsentFailure(SmsManager.RESULT_ERROR_RADIO_OFF))
+        assertFalse(SmsStatusReceiver.isDefinitiveUnsentFailure(SmsManager.RESULT_ERROR_GENERIC_FAILURE))
+        assertFalse(SmsStatusReceiver.isDefinitiveUnsentFailure(Activity.RESULT_CANCELED))
+
+        val uncertainUi = resolveSmsStatusPresentation(
+            status = OtpStatus.FAILED,
+            deliveredAt = null,
+            lastError = "انتهت مهلة تأكيد الإرسال",
+            isUncertainOutcome = true
+        )
+        assertEquals("نتيجة غير مؤكدة — أُوقفت الإعادة", uncertainUi.labelArabic)
+        assertEquals(SmsStatusTone.WAITING, uncertainUi.tone)
     }
 }

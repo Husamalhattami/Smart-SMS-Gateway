@@ -51,7 +51,10 @@ data class OtpMessageEntity(
     val recipientName: String? = null,
     val sourceQueue: String = SmsSourceQueue.OTP_REQUESTS.name,
     val remoteRequestId: String? = null,
-    val externalMessageId: String? = null
+    val externalMessageId: String? = null,
+    val attemptId: String? = null,
+    val attemptStartedAt: Long? = null,
+    val isUncertainOutcome: Boolean = false
 )
 
 data class MessageCounts(
