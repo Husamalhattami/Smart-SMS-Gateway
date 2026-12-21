@@ -219,11 +219,11 @@ class OtpGatewayEngine(
                                             phoneRaw = req.phoneRaw,
                                             phoneNormalized = req.phoneRaw,
                                             otpCode = "-",
-                                            messageBody = "",
+                                            messageBody = buildStoredRewardPreviewBody(req),
                                             status = OtpStatus.FAILED,
                                             retryCount = req.remoteRetryCount,
                                             maxRetries = req.maxRetries,
-                                            lastError = "تم رفض الطلب: غير مصرح به (is_authorized=false أو مصدر غير موثوق)",
+                                            lastError = buildRewardUnauthorizedReason(req),
                                             syncedToSupabase = true,
                                             createdAt = now,
                                             updatedAt = now,
@@ -265,7 +265,13 @@ class OtpGatewayEngine(
                             enqueueRemoteRewardRequest(req, existing, config, now)
                         }
                     } else if (fetchError == null) {
-                        fetchError = rewardResult.exceptionOrNull()?.message
+                        val rawRewardErr = rewardResult.exceptionOrNull()?.message
+                            ?: "تعذر جلب طلبات المكافآت"
+                        fetchError = if (rawRewardErr.contains("Supabase", ignoreCase = true)) {
+                            rawRewardErr
+                        } else {
+                            "فشل الاتصال بـ Supabase (بوابة المكافآت): $rawRewardErr"
+                        }
                     }
                 }
             }
@@ -805,11 +811,11 @@ class OtpGatewayEngine(
                     phoneRaw = req.phoneRaw,
                     phoneNormalized = req.phoneRaw,
                     otpCode = "-",
-                    messageBody = "",
+                    messageBody = buildStoredRewardPreviewBody(req),
                     status = OtpStatus.FAILED,
                     retryCount = effectiveRetries,
                     maxRetries = effectiveMaxRetries,
-                    lastError = "تم رفض الطلب: مصدر غير مصرح به أو غير موثوق (${req.sourceApp ?: "غير محدد"})",
+                    lastError = buildRewardUnauthorizedReason(req),
                     syncedToSupabase = false,
                     createdAt = existing?.createdAt ?: now,
                     updatedAt = now,
@@ -820,7 +826,11 @@ class OtpGatewayEngine(
             return
         }
 
-        val builtBody = PhoneNumberNormalizer.buildRewardMessageBody(
+        val rawOriginalMessage = req.customMessage?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { PhoneNumberNormalizer.normalizeMessageFormatting(it) }
+            ?.takeIf { it.isNotBlank() }
+        val builtBody = rawOriginalMessage ?: PhoneNumberNormalizer.buildRewardMessageBody(
             recipientName = req.recipientName,
             rewardType = req.rewardType,
             rewardValue = req.rewardValue,
@@ -839,7 +849,7 @@ class OtpGatewayEngine(
                     phoneRaw = req.phoneRaw,
                     phoneNormalized = req.phoneRaw,
                     otpCode = "-",
-                    messageBody = "",
+                    messageBody = EMPTY_REWARD_BODY_FALLBACK,
                     status = OtpStatus.FAILED,
                     retryCount = effectiveRetries,
                     maxRetries = effectiveMaxRetries,
@@ -870,7 +880,7 @@ class OtpGatewayEngine(
                         status = OtpStatus.FAILED,
                         retryCount = effectiveRetries,
                         maxRetries = effectiveMaxRetries,
-                        lastError = normalized.reasonArabic,
+                        lastError = "رقم هاتف غير صالح: ${normalized.reasonArabic}",
                         syncedToSupabase = false,
                         createdAt = existing?.createdAt ?: now,
                         updatedAt = now,
@@ -919,6 +929,18 @@ class OtpGatewayEngine(
         val fresh = dao.getById(localMessageId) ?: return false
         if (fresh.status == OtpStatus.SENT || fresh.status == OtpStatus.SENDING) return false
         if (fresh.smsDispatched && fresh.status == OtpStatus.PENDING) return false
+        if (fresh.messageType == SmsMessageType.REWARD.name && fresh.phoneNormalized.contains('@')) {
+            dao.update(
+                fresh.copy(
+                    status = OtpStatus.FAILED,
+                    lastError = "رقم هاتف غير صالح: لا يمكن استخدام البريد الإلكتروني كرقم هاتف",
+                    nextRetryAt = null,
+                    updatedAt = now,
+                    syncedToSupabase = fresh.remoteId == null
+                )
+            )
+            return false
+        }
 
         if (!smsDispatcher.hasSendSmsPermission()) {
             dao.update(
@@ -1089,11 +1111,19 @@ class OtpGatewayEngine(
             val reason = SmsStatusReceiver.mapResultCodeToArabicError(resultCode, errorCode)
             val permanent = SmsStatusReceiver.isPermanentFailure(resultCode)
             val isOtp = entity.messageType == SmsMessageType.OTP.name
+            val isReward = entity.messageType == SmsMessageType.REWARD.name
             val definitiveUnsent = SmsStatusReceiver.isDefinitiveUnsentFailure(resultCode)
             if (isOtp && !permanent && !definitiveUnsent) {
                 applyUncertainFailure(
                     entity = entity,
                     reason = "$reason — نتيجة غير مؤكدة، تم إيقاف إعادة الإرسال التلقائي لمنع تكرار رمز التحقق.",
+                    now = now
+                )
+            } else if (isReward && (permanent || isNonRetryableRewardCarrierFailure(resultCode, reason))) {
+                applyFailure(
+                    entity = entity,
+                    reason = "فشل إرسال من شركة الاتصالات: $reason — يُرجى التحقق من رصيد الشريحة أو باقة الرسائل. تم إيقاف إعادة المحاولة التلقائية.",
+                    isPermanent = true,
                     now = now
                 )
             } else {
@@ -1373,6 +1403,7 @@ class OtpGatewayEngine(
         val unsynced = dao.getUnsyncedStatusMessages()
         var synced = 0
         var lastOtpError: String? = null
+        var lastRewardSyncError: String? = null
         for (item in unsynced) {
             val remoteId = item.remoteId ?: continue
             val sentIso = item.sentAt?.let { formatIso8601(it) }
@@ -1404,6 +1435,14 @@ class OtpGatewayEngine(
                 if (res.isSuccess) {
                     dao.update(item.copy(syncedToSupabase = true))
                     synced++
+                } else {
+                    val rawErr = res.exceptionOrNull()?.message
+                        ?: "تعذر تحديث حالة طلب المكافأة ($remoteRowId)"
+                    lastRewardSyncError = if (rawErr.contains("Supabase", ignoreCase = true)) {
+                        rawErr
+                    } else {
+                        "فشل الاتصال بـ Supabase (تحديث حالة المكافأة): $rawErr"
+                    }
                 }
                 continue
             }
@@ -1436,12 +1475,57 @@ class OtpGatewayEngine(
                     ?: "تعذر تحديث حالة الطلب ($remoteId) في ${config.tableName}"
             }
         }
-        return synced to lastOtpError
+        return synced to (lastOtpError ?: lastRewardSyncError)
     }
 
     companion object {
         const val SENDING_TIMEOUT_MS = 30_000L
         const val OTP_DUPLICATE_WINDOW_MS = 120_000L
+        const val EMPTY_REWARD_BODY_FALLBACK = "(لا يوجد نص رسالة محفوظ في قاعدة البيانات)"
+
+        internal fun buildStoredRewardPreviewBody(req: RemoteRewardSmsRequest): String {
+            val rawCustom = req.customMessage?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { PhoneNumberNormalizer.normalizeMessageFormatting(it) }
+                ?.takeIf { it.isNotBlank() }
+            if (rawCustom != null) return rawCustom
+
+            val built = PhoneNumberNormalizer.buildRewardMessageBody(
+                recipientName = req.recipientName,
+                rewardType = req.rewardType,
+                rewardValue = req.rewardValue,
+                rewardReason = req.rewardReason,
+                rewardDetails = req.rewardDetails,
+                customMessage = req.customMessage
+            )
+            return built.ifBlank { EMPTY_REWARD_BODY_FALLBACK }
+        }
+
+        internal fun buildRewardUnauthorizedReason(req: RemoteRewardSmsRequest): String {
+            val src = req.sourceApp ?: "فارغ/غير محدد"
+            return if (!req.sourceAllowed) {
+                "مصدر غير مصرح: تم رفض طلب المكافأة لأن المصدر غير موثوق ($src)"
+            } else {
+                "مصدر غير مصرح: تم رفض طلب المكافأة لأن is_authorized=false أو null (المصدر: $src)"
+            }
+        }
+
+        internal fun isNonRetryableRewardCarrierFailure(resultCode: Int, reasonArabic: String): Boolean {
+            if (resultCode == android.telephony.SmsManager.RESULT_ERROR_GENERIC_FAILURE ||
+                resultCode == android.telephony.SmsManager.RESULT_RIL_NETWORK_REJECT ||
+                resultCode == android.telephony.SmsManager.RESULT_RIL_OPERATION_NOT_ALLOWED ||
+                resultCode == android.telephony.SmsManager.RESULT_RIL_ACCESS_BARRED ||
+                resultCode == android.telephony.SmsManager.RESULT_ERROR_LIMIT_EXCEEDED ||
+                resultCode == android.telephony.SmsManager.RESULT_RIL_SIM_ABSENT
+            ) {
+                return true
+            }
+            val lower = reasonArabic.lowercase(Locale.ROOT)
+            return lower.contains("رصيد") ||
+                lower.contains("credit") ||
+                lower.contains("insufficient") ||
+                lower.contains("balance")
+        }
 
         fun computeBackoffMillis(attempt: Int): Long {
             return when (attempt) {

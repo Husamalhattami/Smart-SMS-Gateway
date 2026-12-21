@@ -1611,6 +1611,7 @@ class SupabaseClient(
 
         val ALLOWED_SOURCE_APPS = setOf(
             "smart_worker",
+            "smart_worker_account",
             "smart_worker_app",
             "smart-worker",
             "smartworker",

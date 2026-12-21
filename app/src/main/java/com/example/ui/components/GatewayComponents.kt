@@ -929,10 +929,14 @@ fun OtpMessageCard(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = normalizedDisplayBody,
+                            text = normalizedDisplayBody.ifBlank { "(لا يوجد نص رسالة محفوظ في هذا السجل)" },
                             modifier = Modifier.padding(10.dp),
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface,
+                            color = if (normalizedDisplayBody.isBlank()) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
                             maxLines = 6,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -1035,18 +1039,42 @@ fun OtpMessageCard(
                         message.status == OtpStatus.RETRY_WAIT ||
                         message.isUncertainOutcome
                     val bannerColor = if (isWaitingState) AmberWarning else CrimsonError
+                    val errorCategory = remember(message.lastError) {
+                        val err = message.lastError
+                        when {
+                            err.contains("غير مصرح") || err.contains("غير موثوق") -> "مصدر غير مصرح"
+                            err.contains("رقم هاتف غير صالح") || err.contains("البريد الإلكتروني") || err.contains("رقم الهاتف") -> "رقم هاتف غير صالح"
+                            err.contains("شركة الاتصالات") || err.contains("رصيد") || err.contains("GENERIC_FAILURE") ||
+                                err.contains("NETWORK_REJECT") || err.contains("LIMIT_EXCEEDED") || err.contains("NO_SERVICE") ||
+                                err.contains("RADIO_OFF") -> "فشل إرسال من شركة الاتصالات"
+                            err.contains("Supabase", ignoreCase = true) || err.contains("الإنترنت") -> "فشل الاتصال بـ Supabase"
+                            else -> null
+                        }
+                    }
                     Surface(
                         color = bannerColor.copy(alpha = 0.09f),
                         border = BorderStroke(1.dp, bannerColor.copy(alpha = 0.28f)),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = message.lastError,
+                        Column(
                             modifier = Modifier.padding(10.dp),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = bannerColor
-                        )
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (errorCategory != null) {
+                                Text(
+                                    text = errorCategory,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = bannerColor
+                                )
+                            }
+                            Text(
+                                text = message.lastError,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = bannerColor
+                            )
+                        }
                     }
                 }
             }

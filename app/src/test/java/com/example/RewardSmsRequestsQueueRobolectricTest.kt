@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.Application
 import android.content.pm.PackageManager
+import android.telephony.SmsManager
 import android.telephony.TelephonyManager
 import androidx.room.Room
 import androidx.sqlite.db.SupportSQLiteDatabase
@@ -252,6 +253,7 @@ class RewardSmsRequestsQueueRobolectricTest {
               "phone": "772222222",
               "reward_type": "رصيد",
               "reward_value": "1000 ريال",
+              "source_app": "smart_worker",
               "is_authorized": true,
               "status": "RETRY",
               "retry_count": 1,
@@ -342,6 +344,7 @@ class RewardSmsRequestsQueueRobolectricTest {
               "recipient_name": "سالم",
               "reward_type": "رصيد",
               "reward_value": "500 ريال",
+              "source_app": "smart_worker",
               "is_authorized": true,
               "status": "PENDING",
               "retry_count": 0,
@@ -367,6 +370,7 @@ class RewardSmsRequestsQueueRobolectricTest {
               "phone": "777777777",
               "reward_type": "رصيد",
               "reward_value": "500 ريال",
+              "source_app": "smart_worker",
               "is_authorized": true,
               "status": "RETRY",
               "retry_count": 3,
@@ -501,5 +505,235 @@ class RewardSmsRequestsQueueRobolectricTest {
         cursor.close()
         migrated.close()
         context.deleteDatabase(dbName)
+    }
+
+    @Test
+    fun `accepts SMART_WORKER_ACCOUNT after normalization and rejects empty or blank source_app fail-closed`() = runTest {
+        val client = RewardSmsGatewayClient()
+        assertTrue(
+            "smart_worker_account must be in ALLOWED_SOURCE_APPS",
+            "smart_worker_account" in SupabaseClient.ALLOWED_SOURCE_APPS
+        )
+
+        val accepted = client.parseRewardRow(
+            row = mapOf(
+                "id" to "r-acc-1",
+                "phone" to "771234567",
+                "message" to "مبروك مكافأتك!",
+                "source_app" to "  \"SMART_WORKER_ACCOUNT\u200B\"  ",
+                "is_authorized" to true
+            ),
+            defaultMaxRetries = 3
+        )!!
+        assertTrue("SMART_WORKER_ACCOUNT must be accepted after normalizeSourceApp", accepted.authorized)
+        assertTrue(accepted.sourceAllowed)
+        assertTrue(accepted.authFlagAllowed)
+        assertEquals("SMART_WORKER_ACCOUNT", accepted.sourceApp)
+
+        val missingSource = client.parseRewardRow(
+            row = mapOf(
+                "id" to "r-miss-1",
+                "phone" to "771234567",
+                "message" to "مبروك!",
+                "is_authorized" to true
+            ),
+            defaultMaxRetries = 3
+        )!!
+        assertFalse("Missing source_app must be rejected fail-closed", missingSource.authorized)
+        assertFalse(missingSource.sourceAllowed)
+        assertTrue(missingSource.authFlagAllowed)
+
+        val blankSource = client.parseRewardRow(
+            row = mapOf(
+                "id" to "r-blank-1",
+                "phone" to "771234567",
+                "message" to "مبروك!",
+                "source_app" to "   \u200B  ",
+                "is_authorized" to true
+            ),
+            defaultMaxRetries = 3
+        )!!
+        assertFalse("Blank source_app must be rejected fail-closed", blankSource.authorized)
+        assertFalse(blankSource.sourceAllowed)
+    }
+
+    @Test
+    fun `rejected reward preserves original DB messageBody and reports clear unauthorized cause`() = runTest {
+        configureBothQueues()
+        interceptor.rewardPendingJson = """
+            [
+              {
+                "id": "rej-src-1",
+                "phone": "771234567",
+                "recipient_name": "خالد",
+                "message": "تهانينا خالد! حصلت على مكافأة شهرية بقيمة 2000 ريال.",
+                "source_app": "unknown_app",
+                "is_authorized": true,
+                "status": "PENDING"
+              },
+              {
+                "id": "rej-auth-2",
+                "phone": "772223334",
+                "recipient_name": "أحمد",
+                "message": "رسالة مكافأة غير مصرحة",
+                "source_app": "SMART_WORKER_ACCOUNT",
+                "is_authorized": false,
+                "status": "PENDING"
+              }
+            ]
+        """.trimIndent()
+
+        val summary = engine.runCycle()
+        assertEquals(0, summary.fetchedCount)
+        assertEquals(0, summary.dispatchedCount)
+
+        val r1 = db.otpMessageDao().getByRemoteId("reward:rej-src-1")!!
+        assertEquals(OtpStatus.FAILED, r1.status)
+        assertEquals("تهانينا خالد! حصلت على مكافأة شهرية بقيمة 2000 ريال.", r1.messageBody)
+        assertTrue("Expected unauthorized source message: ${r1.lastError}", r1.lastError.orEmpty().contains("مصدر غير مصرح"))
+        assertTrue(r1.lastError.orEmpty().contains("unknown_app"))
+
+        val r2 = db.otpMessageDao().getByRemoteId("reward:rej-auth-2")!!
+        assertEquals(OtpStatus.FAILED, r2.status)
+        assertEquals("رسالة مكافأة غير مصرحة", r2.messageBody)
+        assertTrue(r2.lastError.orEmpty().contains("مصدر غير مصرح"))
+        assertTrue(r2.lastError.orEmpty().contains("is_authorized=false"))
+    }
+
+    @Test
+    fun `authorized SMART_WORKER_ACCOUNT reward preserves original DB message text`() = runTest {
+        configureBothQueues()
+        interceptor.rewardPendingJson = """
+            [{
+              "id": "ok-swa-1",
+              "request_id": "swa-req-1",
+              "phone": "771234567",
+              "recipient_name": "علي",
+              "reward_type": "نقاط",
+              "reward_value": "500",
+              "message": "نص المكافأة الأصلي من قاعدة البيانات",
+              "source_app": "SMART_WORKER_ACCOUNT",
+              "is_authorized": true,
+              "status": "PENDING",
+              "retry_count": 0,
+              "max_retries": 3
+            }]
+        """.trimIndent()
+
+        val summary = engine.runCycle()
+        assertEquals(1, summary.fetchedCount)
+        assertEquals(1, summary.dispatchedCount)
+
+        val saved = db.otpMessageDao().getByRemoteId("reward:ok-swa-1")!!
+        assertEquals(OtpStatus.SENDING, saved.status)
+        assertEquals("نص المكافأة الأصلي من قاعدة البيانات", saved.messageBody)
+    }
+
+    @Test
+    fun `reward with email instead of phone is never sent and preserves messageBody with invalid phone reason`() = runTest {
+        configureBothQueues()
+        interceptor.rewardPendingJson = """
+            [{
+              "id": "email-1",
+              "phone": "worker@example.com",
+              "recipient_name": "سالم",
+              "message": "مكافأة خاصة لك",
+              "source_app": "SMART_WORKER_ACCOUNT",
+              "is_authorized": true,
+              "status": "PENDING",
+              "retry_count": 0,
+              "max_retries": 3
+            }]
+        """.trimIndent()
+
+        val summary = engine.runCycle()
+        assertEquals(1, summary.fetchedCount)
+        assertEquals(0, summary.dispatchedCount)
+
+        val saved = db.otpMessageDao().getByRemoteId("reward:email-1")!!
+        assertEquals(OtpStatus.FAILED, saved.status)
+        assertEquals("مكافأة خاصة لك", saved.messageBody)
+        assertTrue(saved.lastError.orEmpty().contains("رقم هاتف غير صالح"))
+        assertTrue(saved.lastError.orEmpty().contains("البريد الإلكتروني"))
+    }
+
+    @Test
+    fun `reward carrier failure such as GENERIC_FAILURE or LIMIT_EXCEEDED does not auto-retry`() = runTest {
+        configureBothQueues()
+        interceptor.rewardPendingJson = """
+            [{
+              "id": "credit-1",
+              "phone": "771234567",
+              "message": "مبروك المكافأة",
+              "source_app": "SMART_WORKER_ACCOUNT",
+              "is_authorized": true,
+              "status": "PENDING",
+              "retry_count": 0,
+              "max_retries": 3
+            }]
+        """.trimIndent()
+
+        engine.runCycle()
+        val saved = db.otpMessageDao().getByRemoteId("reward:credit-1")!!
+        assertEquals(OtpStatus.SENDING, saved.status)
+
+        engine.handleSentBroadcast(
+            messageId = saved.id,
+            resultCode = SmsManager.RESULT_ERROR_GENERIC_FAILURE,
+            errorCode = 111,
+            isLastPart = true,
+            attemptId = saved.attemptId,
+            requireMatchingAttemptId = true
+        )
+
+        val failed = db.otpMessageDao().getByRemoteId("reward:credit-1")!!
+        assertEquals(OtpStatus.FAILED, failed.status)
+        assertEquals(null, failed.nextRetryAt)
+        assertTrue("Expected carrier failure label: ${failed.lastError}", failed.lastError.orEmpty().contains("فشل إرسال من شركة الاتصالات"))
+        assertTrue(failed.lastError.orEmpty().contains("رصيد"))
+
+        // Next cycle must NOT re-dispatch
+        val next = engine.runCycle()
+        assertEquals(0, next.dispatchedCount)
+    }
+
+    @Test
+    fun `reward fetch failure surfaces Supabase connection error cleanly without affecting OTP`() = runTest {
+        configureBothQueues()
+        val failingOkHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val (code, body) = when {
+                url.contains("/functions/v1/reward-sms-gateway") ->
+                    503 to """{"code":"DB_DOWN","message":"Service unavailable"}"""
+                url.contains("/rest/v1/otp_requests") ->
+                    200 to "[]"
+                else -> 404 to "{}"
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message("ERR")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+
+        val failEngine = OtpGatewayEngine(
+            dao = db.otpMessageDao(),
+            preferences = prefs,
+            secretStorage = QueueSecretStorage(),
+            supabaseClient = SupabaseClient(failingOkHttp),
+            smsDispatcher = AndroidSmsDispatcher(context),
+            simCardManager = SimCardManager(context),
+            readinessProvider = { DeviceReadinessState() },
+            rewardGatewayClient = RewardSmsGatewayClient(failingOkHttp),
+            clock = { fakeClock.get() },
+            batchPaceDelayMs = 0L
+        )
+
+        val summary = failEngine.runCycle()
+        assertNotNull(summary.error)
+        assertTrue("Expected Supabase error wording: ${summary.error}", summary.error!!.contains("Supabase"))
     }
 }

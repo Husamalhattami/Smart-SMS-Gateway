@@ -16,6 +16,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.Locale
 import javax.net.ssl.SSLException
 
 data class RemoteRewardSmsRequest(
@@ -30,6 +31,8 @@ data class RemoteRewardSmsRequest(
     val customMessage: String? = null,
     val sourceApp: String? = null,
     val authorized: Boolean = false,
+    val authFlagAllowed: Boolean = false,
+    val sourceAllowed: Boolean = false,
     val remoteRetryCount: Int = 0,
     val maxRetries: Int = 3
 ) {
@@ -73,7 +76,7 @@ class RewardSmsGatewayClient(
             return "يجب أن يبدأ رابط Supabase ببروتوكول HTTPS الآمن"
         }
         val parsed = rawUrl.toHttpUrlOrNull() ?: return "صيغة رابط Supabase غير صحيحة"
-        val host = parsed.host.lowercase()
+        val host = parsed.host.lowercase(Locale.ROOT)
         if (host == "localhost" || host == "127.0.0.1" || host == "::1" ||
             host.startsWith("10.") || host.startsWith("192.168.") || host == "169.254.169.254"
         ) {
@@ -176,7 +179,7 @@ class RewardSmsGatewayClient(
         val payload = buildMap<String, Any?> {
             put("action", "report_reward_status")
             put("remoteId", remoteRowId)
-            put("status", status.uppercase())
+            put("status", status.uppercase(Locale.ROOT))
             put("retryCount", retryCount.coerceAtLeast(0))
             put("errorMessage", errorMessage)
             if (!externalMessageId.isNullOrBlank()) put("externalMessageId", externalMessageId)
@@ -202,7 +205,7 @@ class RewardSmsGatewayClient(
         val rewardReason = row["reward_reason"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
         val rewardDetails = row["reward_details"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
         val customMessage = row["message"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        val sourceApp = row["source_app"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        val sourceApp = SupabaseClient.normalizeSourceApp(row["source_app"]?.toString())
 
         val authFlag = row["is_authorized"] ?: row["authorized"]
         val authOk = when (authFlag) {
@@ -211,7 +214,9 @@ class RewardSmsGatewayClient(
             is Number -> authFlag.toInt() == 1
             else -> false
         }
-        val sourceAllowed = sourceApp == null || sourceApp.lowercase() in SupabaseClient.ALLOWED_SOURCE_APPS
+        // Fail-closed: blank, null, or unknown source_app is always rejected
+        val sourceAllowed = sourceApp != null &&
+            sourceApp.lowercase(Locale.ROOT) in SupabaseClient.ALLOWED_SOURCE_APPS
 
         val remoteRetries = parseIntField(row["retry_count"], 0).coerceAtLeast(0)
         val maxRetries = parseIntField(row["max_retries"], defaultMaxRetries).coerceIn(0, 10)
@@ -228,6 +233,8 @@ class RewardSmsGatewayClient(
             customMessage = customMessage,
             sourceApp = sourceApp,
             authorized = authOk && sourceAllowed,
+            authFlagAllowed = authOk,
+            sourceAllowed = sourceAllowed,
             remoteRetryCount = remoteRetries,
             maxRetries = maxRetries
         )
