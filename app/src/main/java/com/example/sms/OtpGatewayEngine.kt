@@ -22,6 +22,7 @@ import com.example.data.remote.SupabaseClient
 import com.example.util.DeviceReadinessState
 import com.example.util.PhoneNormalizationResult
 import com.example.util.PhoneNumberNormalizer
+import com.example.util.SmsMessageCategoryResolver
 import com.example.util.ReadinessProvider
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -209,6 +210,12 @@ class OtpGatewayEngine(
                             // Never claim or dispatch unauthorized requests (fail-closed)
                             if (!req.authorized) {
                                 if (existing == null) {
+                                    val previewBody = buildStoredRewardPreviewBody(req)
+                                    val resolvedType = SmsMessageCategoryResolver.resolveType(
+                                        req.rawMessageType,
+                                        req.rewardType,
+                                        previewBody
+                                    )
                                     dao.insertIfAbsent(
                                         OtpMessageEntity(
                                             id = "reward-${req.id}",
@@ -219,7 +226,7 @@ class OtpGatewayEngine(
                                             phoneRaw = req.phoneRaw,
                                             phoneNormalized = req.phoneRaw,
                                             otpCode = "-",
-                                            messageBody = buildStoredRewardPreviewBody(req),
+                                            messageBody = previewBody,
                                             status = OtpStatus.FAILED,
                                             retryCount = req.remoteRetryCount,
                                             maxRetries = req.maxRetries,
@@ -227,7 +234,7 @@ class OtpGatewayEngine(
                                             syncedToSupabase = true,
                                             createdAt = now,
                                             updatedAt = now,
-                                            messageType = SmsMessageType.REWARD.name,
+                                            messageType = resolvedType,
                                             recipientName = PhoneNumberNormalizer.sanitizeField(req.recipientName, 40)
                                                 .takeIf { it.isNotBlank() }
                                         )
@@ -241,11 +248,20 @@ class OtpGatewayEngine(
                                 continue
                             }
 
-                            // Never re-send already SENT, SENDING, or queued PENDING messages
+                            // Never re-send already SENT, SENDING, queued PENDING, or non-retryable FAILED reward rows
+                            val existingNonRetryableFailure = existing != null &&
+                                existing.status == OtpStatus.FAILED &&
+                                (existing.lastError?.let { err ->
+                                    err.contains("غير مصرح") ||
+                                        err.contains("رقم هاتف غير صالح") ||
+                                        err.contains("شركة الاتصالات") ||
+                                        err.contains("رصيد")
+                                } == true)
                             if (existing != null && (
                                     existing.status == OtpStatus.SENT ||
                                         existing.status == OtpStatus.SENDING ||
-                                        existing.status == OtpStatus.PENDING
+                                        existing.status == OtpStatus.PENDING ||
+                                        existingNonRetryableFailure
                                     )
                             ) {
                                 continue
@@ -800,6 +816,13 @@ class OtpGatewayEngine(
             if (existing == null) dao.insertIfAbsent(entity) else dao.update(entity)
         }
 
+        val previewForType = buildStoredRewardPreviewBody(req)
+        val resolvedMessageType = SmsMessageCategoryResolver.resolveType(
+            req.rawMessageType,
+            req.rewardType,
+            previewForType
+        )
+
         if (!req.authorized) {
             saveOrUpdate(
                 OtpMessageEntity(
@@ -811,7 +834,7 @@ class OtpGatewayEngine(
                     phoneRaw = req.phoneRaw,
                     phoneNormalized = req.phoneRaw,
                     otpCode = "-",
-                    messageBody = buildStoredRewardPreviewBody(req),
+                    messageBody = previewForType,
                     status = OtpStatus.FAILED,
                     retryCount = effectiveRetries,
                     maxRetries = effectiveMaxRetries,
@@ -819,17 +842,19 @@ class OtpGatewayEngine(
                     syncedToSupabase = false,
                     createdAt = existing?.createdAt ?: now,
                     updatedAt = now,
-                    messageType = SmsMessageType.REWARD.name,
+                    messageType = resolvedMessageType,
                     recipientName = cleanRecipientName
                 )
             )
             return
         }
 
-        val rawOriginalMessage = req.customMessage?.trim()
+        // Preserve exact original message text from the database without rephrasing or prepending headers
+        val rawOriginalMessage = req.customMessage
+            ?.replace("\r\n", "\n")
+            ?.replace("\r", "\n")
+            ?.trim()
             ?.takeIf { it.isNotEmpty() }
-            ?.let { PhoneNumberNormalizer.normalizeMessageFormatting(it) }
-            ?.takeIf { it.isNotBlank() }
         val builtBody = rawOriginalMessage ?: PhoneNumberNormalizer.buildRewardMessageBody(
             recipientName = req.recipientName,
             rewardType = req.rewardType,
@@ -857,7 +882,7 @@ class OtpGatewayEngine(
                     syncedToSupabase = false,
                     createdAt = existing?.createdAt ?: now,
                     updatedAt = now,
-                    messageType = SmsMessageType.REWARD.name,
+                    messageType = resolvedMessageType,
                     recipientName = cleanRecipientName
                 )
             )
@@ -884,7 +909,7 @@ class OtpGatewayEngine(
                         syncedToSupabase = false,
                         createdAt = existing?.createdAt ?: now,
                         updatedAt = now,
-                        messageType = SmsMessageType.REWARD.name,
+                        messageType = resolvedMessageType,
                         recipientName = cleanRecipientName
                     )
                 )
@@ -912,7 +937,7 @@ class OtpGatewayEngine(
                         updatedAt = now,
                         nextRetryAt = null,
                         lastError = null,
-                        messageType = SmsMessageType.REWARD.name,
+                        messageType = resolvedMessageType,
                         recipientName = cleanRecipientName
                     )
                 )
@@ -929,7 +954,9 @@ class OtpGatewayEngine(
         val fresh = dao.getById(localMessageId) ?: return false
         if (fresh.status == OtpStatus.SENT || fresh.status == OtpStatus.SENDING) return false
         if (fresh.smsDispatched && fresh.status == OtpStatus.PENDING) return false
-        if (fresh.messageType == SmsMessageType.REWARD.name && fresh.phoneNormalized.contains('@')) {
+        val isRewardQueueRow = fresh.sourceQueue == SmsSourceQueue.REWARD_SMS_REQUESTS.name ||
+            fresh.messageType in SmsMessageCategoryResolver.REWARD_QUEUE_TYPES
+        if (isRewardQueueRow && fresh.phoneNormalized.contains('@')) {
             dao.update(
                 fresh.copy(
                     status = OtpStatus.FAILED,
@@ -1111,7 +1138,8 @@ class OtpGatewayEngine(
             val reason = SmsStatusReceiver.mapResultCodeToArabicError(resultCode, errorCode)
             val permanent = SmsStatusReceiver.isPermanentFailure(resultCode)
             val isOtp = entity.messageType == SmsMessageType.OTP.name
-            val isReward = entity.messageType == SmsMessageType.REWARD.name
+            val isReward = entity.sourceQueue == SmsSourceQueue.REWARD_SMS_REQUESTS.name ||
+                entity.messageType in SmsMessageCategoryResolver.REWARD_QUEUE_TYPES
             val definitiveUnsent = SmsStatusReceiver.isDefinitiveUnsentFailure(resultCode)
             if (isOtp && !permanent && !definitiveUnsent) {
                 applyUncertainFailure(
@@ -1484,10 +1512,11 @@ class OtpGatewayEngine(
         const val EMPTY_REWARD_BODY_FALLBACK = "(لا يوجد نص رسالة محفوظ في قاعدة البيانات)"
 
         internal fun buildStoredRewardPreviewBody(req: RemoteRewardSmsRequest): String {
-            val rawCustom = req.customMessage?.trim()
+            val rawCustom = req.customMessage
+                ?.replace("\r\n", "\n")
+                ?.replace("\r", "\n")
+                ?.trim()
                 ?.takeIf { it.isNotEmpty() }
-                ?.let { PhoneNumberNormalizer.normalizeMessageFormatting(it) }
-                ?.takeIf { it.isNotBlank() }
             if (rawCustom != null) return rawCustom
 
             val built = PhoneNumberNormalizer.buildRewardMessageBody(

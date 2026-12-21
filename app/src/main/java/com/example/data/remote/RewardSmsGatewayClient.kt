@@ -29,6 +29,7 @@ data class RemoteRewardSmsRequest(
     val rewardReason: String? = null,
     val rewardDetails: String? = null,
     val customMessage: String? = null,
+    val rawMessageType: String? = null,
     val sourceApp: String? = null,
     val authorized: Boolean = false,
     val authFlagAllowed: Boolean = false,
@@ -204,7 +205,18 @@ class RewardSmsGatewayClient(
         val rewardValue = row["reward_value"]?.let { normalizeScalar(it) }?.takeIf { it.isNotEmpty() }
         val rewardReason = row["reward_reason"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
         val rewardDetails = row["reward_details"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        val customMessage = row["message"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        val customMessage = listOf("message", "message_body", "body", "sms_body", "text")
+            .firstNotNullOfOrNull { key ->
+                row[key]?.toString()
+                    ?.replace("\r\n", "\n")
+                    ?.replace("\r", "\n")
+                    ?.takeIf { it.isNotBlank() }
+                    ?.trim()
+            }
+        val rawMessageType = listOf("message_type", "event_type", "category", "notification_type", "sms_type", "type")
+            .firstNotNullOfOrNull { key ->
+                row[key]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            }
         val sourceApp = SupabaseClient.normalizeSourceApp(row["source_app"]?.toString())
 
         val authFlag = row["is_authorized"] ?: row["authorized"]
@@ -231,6 +243,7 @@ class RewardSmsGatewayClient(
             rewardReason = rewardReason,
             rewardDetails = rewardDetails,
             customMessage = customMessage,
+            rawMessageType = rawMessageType,
             sourceApp = sourceApp,
             authorized = authOk && sourceAllowed,
             authFlagAllowed = authOk,

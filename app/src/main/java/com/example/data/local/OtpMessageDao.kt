@@ -62,10 +62,10 @@ interface OtpMessageDao {
         WHERE status = 'PENDING' 
            OR (status = 'RETRY_WAIT' AND (nextRetryAt IS NULL OR nextRetryAt <= :now))
         ORDER BY 
-            CASE messageType
-                WHEN 'OTP' THEN 0
-                WHEN 'REWARD' THEN 1
-                WHEN 'RENEWAL' THEN 2
+            CASE
+                WHEN messageType = 'OTP' THEN 0
+                WHEN sourceQueue = 'REWARD_SMS_REQUESTS' OR messageType IN ('REWARD', 'INVITATION', 'REFERRAL', 'ADMIN_REWARD', 'SUBSCRIPTION', 'SECURITY', 'ADMIN') THEN 1
+                WHEN messageType = 'RENEWAL' THEN 2
                 ELSE 3
             END ASC,
             createdAt ASC

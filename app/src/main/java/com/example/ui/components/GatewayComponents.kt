@@ -108,6 +108,8 @@ import com.example.ui.theme.SignalEmerald
 import com.example.util.DeviceReadinessState
 import com.example.util.PhoneNormalizationResult
 import com.example.util.PhoneNumberNormalizer
+import com.example.util.SmsMessageCategoryResolver
+import androidx.compose.foundation.layout.heightIn
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -724,14 +726,10 @@ fun OtpMessageCard(
     var showPhone by remember { mutableStateOf(false) }
     var showUncertainConfirm by remember { mutableStateOf(false) }
 
-    val statusPresentation = remember(message.status, message.deliveredAt, message.lastError, message.isUncertainOutcome) {
-        resolveSmsStatusPresentation(
-            status = message.status,
-            deliveredAt = message.deliveredAt,
-            lastError = message.lastError,
-            isUncertainOutcome = message.isUncertainOutcome
-        )
+    val cardData = remember(message) {
+        resolveUnifiedMessageCardData(message)
     }
+    val statusPresentation = cardData.statusPresentation
     val statusLabel = statusPresentation.labelArabic
     val statusColor = when (statusPresentation.tone) {
         SmsStatusTone.SUCCESS -> SignalEmerald
@@ -741,20 +739,31 @@ fun OtpMessageCard(
     }
 
     val animatedBadgeColor by animateColorAsState(targetValue = statusColor, label = "badge_color")
-    val formattedDate = remember(message.createdAt) {
-        SimpleDateFormat("yyyy/MM/dd hh:mm:ss a", Locale("ar")).format(Date(message.createdAt))
-    }
-    val formattedSentAt = remember(message.sentAt) {
-        message.sentAt?.let { SimpleDateFormat("hh:mm:ss a", Locale("ar")).format(Date(it)) }
-    }
     val formattedDeliveredAt = remember(message.deliveredAt) {
-        message.deliveredAt?.let { SimpleDateFormat("hh:mm:ss a", Locale("ar")).format(Date(it)) }
+        message.deliveredAt?.let { SimpleDateFormat("yyyy/MM/dd hh:mm:ss a", Locale("ar")).format(Date(it)) }
     }
-    val normalizedDisplayBody = remember(message.messageBody) {
-        PhoneNumberNormalizer.normalizeMessageFormatting(message.messageBody)
+    val rawPhoneForDisplay = cardData.phoneDisplay
+    val displayedPhone = remember(rawPhoneForDisplay, showPhone) {
+        if (showPhone) rawPhoneForDisplay else PhoneNumberNormalizer.maskPhoneNumber(rawPhoneForDisplay)
     }
-    val displayedPhone = remember(message.phoneNormalized, showPhone) {
-        if (showPhone) message.phoneNormalized else PhoneNumberNormalizer.maskPhoneNumber(message.phoneNormalized)
+    val isOtpMessage = cardData.categoryCode == "OTP"
+    val displayedBody = remember(cardData.fullMessageBody, message.otpCode, isOtpMessage, showCode) {
+        when {
+            cardData.fullMessageBody.isBlank() -> "(لا يوجد نص رسالة محفوظ في هذا السجل)"
+            isOtpMessage && !showCode && message.otpCode.isNotBlank() ->
+                maskOtpInVerbatimBody(cardData.fullMessageBody, message.otpCode)
+            else -> cardData.fullMessageBody
+        }
+    }
+    val categoryColor = when (cardData.categoryCode) {
+        "OTP" -> MaterialTheme.colorScheme.primary
+        "INVITATION" -> CobaltPrimary
+        "REFERRAL" -> SignalEmerald
+        "ADMIN_REWARD" -> EmeraldVibrant
+        "SUBSCRIPTION" -> AmberWarning
+        "SECURITY" -> CrimsonError
+        "ADMIN" -> CobaltPrimary
+        else -> SignalEmerald
     }
 
     Card(
@@ -781,21 +790,23 @@ fun OtpMessageCard(
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                // Header: 1. اسم المستلم, 2. رقم الهاتف, 3. نوع الرسالة, 7. حالة الإرسال
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.Top
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        if (!message.recipientName.isNullOrBlank()) {
-                            Text(
-                                text = message.recipientName,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "المستلم: ${cardData.recipientName}",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -824,25 +835,22 @@ fun OtpMessageCard(
                         }
                     }
 
+                    Spacer(modifier = Modifier.width(8.dp))
+
                     Column(
                         horizontalAlignment = Alignment.End,
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        val (typeLabel, typeColor) = when (message.messageType) {
-                            "REWARD" -> "مكافأة" to SignalEmerald
-                            "RENEWAL" -> "تنبيه تجديد" to AmberWarning
-                            "CAMPAIGN" -> "حملة تسويقية" to CobaltPrimary
-                            else -> "رمز تحقق" to MaterialTheme.colorScheme.primary
-                        }
                         Surface(
-                            color = typeColor.copy(alpha = 0.11f),
-                            shape = RoundedCornerShape(50)
+                            color = categoryColor.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, categoryColor.copy(alpha = 0.30f))
                         ) {
                             Text(
-                                text = typeLabel,
+                                text = cardData.categoryLabel,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = typeColor,
+                                color = categoryColor,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
@@ -852,100 +860,147 @@ fun OtpMessageCard(
                             shape = RoundedCornerShape(50),
                             border = BorderStroke(1.dp, animatedBadgeColor.copy(alpha = 0.35f))
                         ) {
-                            Text(
-                                text = statusLabel,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = animatedBadgeColor,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = statusLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = animatedBadgeColor,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                Text(
+                                    text = statusPresentation.statusCode,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = 10.sp
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }
 
-                if (message.messageType == "OTP") {
+                // OTP masked code chip (when applicable)
+                if (isOtpMessage && message.otpCode.isNotBlank()) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(10.dp)
                         ) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                                shape = RoundedCornerShape(10.dp)
+                            Row(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clickable { showCode = !showCode }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .clickable { showCode = !showCode }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = if (showCode) message.otpCode else PhoneNumberNormalizer.maskCode(message.otpCode),
-                                        style = MaterialTheme.typography.labelLarge.copy(
-                                            fontFamily = JetBrainsMonoFamily,
-                                            fontWeight = FontWeight.Bold
-                                        ),
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                    Icon(
-                                        imageVector = if (showCode) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                        contentDescription = "إظهار أو إخفاء الرمز",
-                                        modifier = Modifier.size(16.dp),
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-
-                            if (message.isTestMessage) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.primaryContainer,
-                                    shape = RoundedCornerShape(8.dp)
-                                ) {
-                                    Text(
-                                        text = "تجريبية",
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                                    )
-                                }
+                                Text(
+                                    text = if (showCode) message.otpCode else PhoneNumberNormalizer.maskCode(message.otpCode),
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Icon(
+                                    imageVector = if (showCode) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showCode) "إخفاء الرمز ونص التحقق" else "إظهار الرمز ونص التحقق",
+                                    modifier = Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
 
-                        Text(
-                            text = formattedDate,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        if (message.isTestMessage) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text(
+                                    text = "تجريبية",
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
                     }
-                } else {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
+                }
+
+                // 4. نص الرسالة كاملًا (verbatim, zero truncation even when failed/rejected)
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            text = normalizedDisplayBody.ifBlank { "(لا يوجد نص رسالة محفوظ في هذا السجل)" },
-                            modifier = Modifier.padding(10.dp),
+                            text = "نص الرسالة كاملًا",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = displayedBody,
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (normalizedDisplayBody.isBlank()) {
+                            color = if (cardData.fullMessageBody.isBlank()) {
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             } else {
                                 MaterialTheme.colorScheme.onSurface
-                            },
-                            maxLines = 6,
-                            overflow = TextOverflow.Ellipsis
+                            }
                         )
                     }
-                    Text(
-                        text = formattedDate,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                }
+
+                // 5. وقت إنشاء الطلب, 6. وقت محاولة الإرسال, 9. عدد المحاولات, 10. معرّف التتبع الداخلي
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        MessageMetaRow(label = "وقت إنشاء الطلب", value = cardData.createdAtFormatted)
+                        MessageMetaRow(label = "وقت محاولة الإرسال", value = cardData.attemptAtFormatted)
+                        if (formattedDeliveredAt != null) {
+                            MessageMetaRow(label = "وقت التسليم للمستلم", value = formattedDeliveredAt)
+                        }
+                        MessageMetaRow(label = "عدد المحاولات", value = cardData.attemptsLabel)
+                        MessageMetaRow(
+                            label = "معرّف التتبع الداخلي",
+                            value = cardData.internalTrackingId,
+                            isMonospace = true
+                        )
+                        Text(
+                            text = "ملاحظة: معرّف بوابة داخلي وليس معرّف شركة الاتصالات",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
+                        )
+                    }
                 }
 
                 if (!message.attemptId.isNullOrBlank()) {
@@ -974,9 +1029,6 @@ fun OtpMessageCard(
                 ) {
                     val metaParts = buildList {
                         message.simLabel?.let { add(it) }
-                        if (formattedSentAt != null) add("إرسال: $formattedSentAt")
-                        if (formattedDeliveredAt != null) add("تسليم: $formattedDeliveredAt")
-                        if (message.retryCount > 0) add("محاولات: ${message.retryCount}/${message.maxRetries}")
                         if (message.remoteId != null) {
                             add(if (message.syncedToSupabase) "متزامن مع Supabase" else "بانتظار مزامنة الحالة")
                         }
@@ -1026,31 +1078,13 @@ fun OtpMessageCard(
                     }
                 }
 
-                if (!message.externalMessageId.isNullOrBlank()) {
-                    Text(
-                        text = "معرّف التتبع الداخلي: ${message.externalMessageId} (معرّف بوابة داخلي وليس معرّف شركة الاتصالات)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                if (!message.lastError.isNullOrBlank()) {
+                // 8. سبب الفشل إن وجد
+                if (!cardData.failureReason.isNullOrBlank()) {
                     val isWaitingState = message.status == OtpStatus.PENDING ||
                         message.status == OtpStatus.RETRY_WAIT ||
                         message.isUncertainOutcome
                     val bannerColor = if (isWaitingState) AmberWarning else CrimsonError
-                    val errorCategory = remember(message.lastError) {
-                        val err = message.lastError
-                        when {
-                            err.contains("غير مصرح") || err.contains("غير موثوق") -> "مصدر غير مصرح"
-                            err.contains("رقم هاتف غير صالح") || err.contains("البريد الإلكتروني") || err.contains("رقم الهاتف") -> "رقم هاتف غير صالح"
-                            err.contains("شركة الاتصالات") || err.contains("رصيد") || err.contains("GENERIC_FAILURE") ||
-                                err.contains("NETWORK_REJECT") || err.contains("LIMIT_EXCEEDED") || err.contains("NO_SERVICE") ||
-                                err.contains("RADIO_OFF") -> "فشل إرسال من شركة الاتصالات"
-                            err.contains("Supabase", ignoreCase = true) || err.contains("الإنترنت") -> "فشل الاتصال بـ Supabase"
-                            else -> null
-                        }
-                    }
+                    val errorCategory = cardData.failureCategory
                     Surface(
                         color = bannerColor.copy(alpha = 0.09f),
                         border = BorderStroke(1.dp, bannerColor.copy(alpha = 0.28f)),
@@ -1061,16 +1095,14 @@ fun OtpMessageCard(
                             modifier = Modifier.padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            if (errorCategory != null) {
-                                Text(
-                                    text = errorCategory,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = bannerColor
-                                )
-                            }
                             Text(
-                                text = message.lastError,
+                                text = errorCategory ?: "سبب الفشل",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = bannerColor
+                            )
+                            Text(
+                                text = cardData.failureReason,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = bannerColor
                             )
@@ -1124,6 +1156,123 @@ fun OtpMessageCard(
     }
 }
 
+@Composable
+private fun MessageMetaRow(
+    label: String,
+    value: String,
+    isMonospace: Boolean = false
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        if (isMonospace) {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Medium
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+        } else {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
+    }
+}
+
+internal data class UnifiedMessageCardData(
+    val recipientName: String,
+    val phoneDisplay: String,
+    val categoryCode: String,
+    val categoryLabel: String,
+    val fullMessageBody: String,
+    val createdAtFormatted: String,
+    val attemptAtFormatted: String,
+    val statusPresentation: SmsStatusPresentation,
+    val failureCategory: String?,
+    val failureReason: String?,
+    val retryCount: Int,
+    val maxRetries: Int,
+    val attemptsLabel: String,
+    val internalTrackingId: String
+)
+
+internal fun resolveUnifiedMessageCardData(message: OtpMessageEntity): UnifiedMessageCardData {
+    val category = SmsMessageCategoryResolver.resolvePresentation(
+        messageType = message.messageType,
+        messageBody = message.messageBody
+    )
+    val dateFormatter = SimpleDateFormat("yyyy/MM/dd hh:mm:ss a", Locale("ar"))
+    val createdAtFormatted = dateFormatter.format(Date(message.createdAt))
+    val attemptTimestamp = message.attemptStartedAt ?: message.sentAt
+    val attemptAtFormatted = attemptTimestamp?.let { dateFormatter.format(Date(it)) } ?: "لم تبدأ بعد"
+    val statusPresentation = resolveSmsStatusPresentation(
+        status = message.status,
+        deliveredAt = message.deliveredAt,
+        lastError = message.lastError,
+        isUncertainOutcome = message.isUncertainOutcome
+    )
+    val phoneDisplay = message.phoneNormalized.ifBlank { message.phoneRaw }
+    val trackingId = message.externalMessageId?.takeIf { it.isNotBlank() } ?: message.id
+    val failureReason = message.lastError?.takeIf { it.isNotBlank() }
+    val failureCategory = resolveFailureCategory(failureReason)
+
+    return UnifiedMessageCardData(
+        recipientName = message.recipientName?.takeIf { it.isNotBlank() } ?: "غير محدد",
+        phoneDisplay = phoneDisplay,
+        categoryCode = category.code,
+        categoryLabel = category.labelArabic,
+        fullMessageBody = message.messageBody,
+        createdAtFormatted = createdAtFormatted,
+        attemptAtFormatted = attemptAtFormatted,
+        statusPresentation = statusPresentation,
+        failureCategory = failureCategory,
+        failureReason = failureReason,
+        retryCount = message.retryCount,
+        maxRetries = message.maxRetries,
+        attemptsLabel = "${message.retryCount}/${message.maxRetries}",
+        internalTrackingId = trackingId
+    )
+}
+
+internal fun resolveFailureCategory(lastError: String?): String? {
+    if (lastError.isNullOrBlank()) return null
+    return when {
+        lastError.contains("غير مصرح") || lastError.contains("غير موثوق") -> "مصدر غير مصرح"
+        lastError.contains("البريد الإلكتروني") || lastError.contains("رقم هاتف غير صالح") || lastError.contains("رقم الهاتف") ->
+            "رقم هاتف غير صالح"
+        lastError.contains("الرصيد") || lastError.contains("رصيد") || lastError.contains("no credit", ignoreCase = true) ||
+            lastError.contains("insufficient balance", ignoreCase = true) || lastError.contains("LIMIT_EXCEEDED") ->
+            "فشل إرسال من شركة الاتصالات (رصيد غير كافٍ أو حد مرفوض)"
+        lastError.contains("شركة الاتصالات") || lastError.contains("GENERIC_FAILURE") ||
+            lastError.contains("NETWORK_REJECT") || lastError.contains("NO_SERVICE") ||
+            lastError.contains("RADIO_OFF") -> "فشل إرسال من شركة الاتصالات"
+        lastError.contains("Supabase", ignoreCase = true) || lastError.contains("الإنترنت") ->
+            "فشل الاتصال بـ Supabase"
+        else -> null
+    }
+}
+
+internal fun maskOtpInVerbatimBody(body: String, otpCode: String): String {
+    if (otpCode.isBlank()) return body
+    val masked = PhoneNumberNormalizer.maskCode(otpCode)
+    return body.replace(otpCode, masked)
+}
+
 enum class SmsStatusTone {
     SUCCESS,
     ACTIVE,
@@ -1132,6 +1281,7 @@ enum class SmsStatusTone {
 }
 
 data class SmsStatusPresentation(
+    val statusCode: String,
     val labelArabic: String,
     val tone: SmsStatusTone
 )
@@ -1145,25 +1295,25 @@ internal fun resolveSmsStatusPresentation(
     val waitingForNetwork = isNetworkWaitReason(lastError)
     return when (status) {
         OtpStatus.SENT -> if (deliveredAt != null) {
-            SmsStatusPresentation("تم التسليم إلى هاتف المستلم", SmsStatusTone.SUCCESS)
+            SmsStatusPresentation("SENT", "تم التسليم إلى هاتف المستلم", SmsStatusTone.SUCCESS)
         } else {
-            SmsStatusPresentation("تم تسليمها لشركة الاتصالات", SmsStatusTone.SUCCESS)
+            SmsStatusPresentation("SENT", "تم الإرسال بنجاح من الهاتف إلى شركة الاتصالات", SmsStatusTone.SUCCESS)
         }
-        OtpStatus.SENDING -> SmsStatusPresentation("جارٍ الإرسال...", SmsStatusTone.ACTIVE)
-        OtpStatus.RETRY_WAIT -> if (waitingForNetwork) {
-            SmsStatusPresentation("انتظار الشبكة", SmsStatusTone.WAITING)
-        } else {
-            SmsStatusPresentation("إعادة محاولة الإرسال", SmsStatusTone.WAITING)
-        }
-        OtpStatus.PENDING -> if (waitingForNetwork) {
-            SmsStatusPresentation("انتظار الشبكة", SmsStatusTone.WAITING)
-        } else {
-            SmsStatusPresentation("استلام الطلب", SmsStatusTone.ACTIVE)
-        }
+        OtpStatus.SENDING -> SmsStatusPresentation("PROCESSING", "جارٍ الإرسال", SmsStatusTone.ACTIVE)
+        OtpStatus.RETRY_WAIT -> SmsStatusPresentation(
+            "RETRY",
+            "بانتظار محاولة أخرى مسموح بها",
+            SmsStatusTone.WAITING
+        )
+        OtpStatus.PENDING -> SmsStatusPresentation(
+            "PENDING",
+            "بانتظار الإرسال",
+            if (waitingForNetwork) SmsStatusTone.WAITING else SmsStatusTone.ACTIVE
+        )
         OtpStatus.FAILED -> if (isUncertainOutcome) {
-            SmsStatusPresentation("نتيجة غير مؤكدة — أُوقفت الإعادة", SmsStatusTone.WAITING)
+            SmsStatusPresentation("FAILED", "نتيجة غير مؤكدة — أُوقفت الإعادة", SmsStatusTone.WAITING)
         } else {
-            SmsStatusPresentation("فشل الإرسال", SmsStatusTone.ERROR)
+            SmsStatusPresentation("FAILED", "فشل الإرسال", SmsStatusTone.ERROR)
         }
     }
 }

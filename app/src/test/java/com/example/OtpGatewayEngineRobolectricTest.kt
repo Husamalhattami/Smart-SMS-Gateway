@@ -1198,17 +1198,20 @@ class OtpGatewayEngineRobolectricTest {
         engine.runCycle()
 
         val queuedUi = resolveSmsStatusPresentation(OtpStatus.PENDING, null, null)
-        assertEquals("استلام الطلب", queuedUi.labelArabic)
+        assertEquals("PENDING", queuedUi.statusCode)
+        assertEquals("بانتظار الإرسال", queuedUi.labelArabic)
 
         val sendingUi = resolveSmsStatusPresentation(OtpStatus.SENDING, null, null)
-        assertEquals("جارٍ الإرسال...", sendingUi.labelArabic)
+        assertEquals("PROCESSING", sendingUi.statusCode)
+        assertEquals("جارٍ الإرسال", sendingUi.labelArabic)
 
         val netWaitUi = resolveSmsStatusPresentation(
             OtpStatus.RETRY_WAIT,
             null,
             "لا توجد تغطية شبكة للهاتف حالياً (NO_SERVICE)"
         )
-        assertEquals("انتظار الشبكة", netWaitUi.labelArabic)
+        assertEquals("RETRY", netWaitUi.statusCode)
+        assertEquals("بانتظار محاولة أخرى مسموح بها", netWaitUi.labelArabic)
         assertEquals(SmsStatusTone.WAITING, netWaitUi.tone)
 
         engine.handleSentBroadcast("remote-req-101", Activity.RESULT_OK, -1, true)
@@ -1216,7 +1219,8 @@ class OtpGatewayEngineRobolectricTest {
         assertEquals(OtpStatus.SENT, carrierAccepted.status)
         assertNotNull(carrierAccepted.sentAt)
         val carrierUi = resolveSmsStatusPresentation(carrierAccepted.status, carrierAccepted.deliveredAt, null)
-        assertEquals("تم تسليمها لشركة الاتصالات", carrierUi.labelArabic)
+        assertEquals("SENT", carrierUi.statusCode)
+        assertEquals("تم الإرسال بنجاح من الهاتف إلى شركة الاتصالات", carrierUi.labelArabic)
 
         fakeClock.addAndGet(2_500L)
         engine.handleDeliveredBroadcast("remote-req-101", Activity.RESULT_OK)
@@ -1225,6 +1229,7 @@ class OtpGatewayEngineRobolectricTest {
         assertEquals(carrierAccepted.sentAt, delivered.sentAt)
         assertNotNull(delivered.deliveredAt)
         val deliveredUi = resolveSmsStatusPresentation(delivered.status, delivered.deliveredAt, null)
+        assertEquals("SENT", deliveredUi.statusCode)
         assertEquals("تم التسليم إلى هاتف المستلم", deliveredUi.labelArabic)
     }
 

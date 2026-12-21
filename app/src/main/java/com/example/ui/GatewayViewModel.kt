@@ -22,6 +22,8 @@ import com.example.data.local.MessageCounts
 import com.example.data.local.OtpMessageEntity
 import com.example.data.local.OtpStatus
 import com.example.data.local.SmsMessageType
+import com.example.data.local.SmsSourceQueue
+import com.example.util.SmsMessageCategoryResolver
 import com.example.data.local.SupabaseKeySecurity
 import com.example.service.GatewayWatchdogJobService
 import com.example.service.OtpGatewayService
@@ -148,7 +150,8 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
             val matchesFilter = when (filter) {
                 LogFilter.ALL -> true
                 LogFilter.OTP -> msg.messageType == SmsMessageType.OTP.name
-                LogFilter.REWARDS -> msg.messageType == SmsMessageType.REWARD.name
+                LogFilter.REWARDS -> msg.sourceQueue == SmsSourceQueue.REWARD_SMS_REQUESTS.name ||
+                    msg.messageType in SmsMessageCategoryResolver.REWARD_QUEUE_TYPES
                 LogFilter.MARKETING -> msg.messageType == SmsMessageType.RENEWAL.name || msg.messageType == SmsMessageType.CAMPAIGN.name
                 LogFilter.SENT -> msg.status == OtpStatus.SENT
                 LogFilter.PENDING -> msg.status == OtpStatus.PENDING ||
@@ -162,6 +165,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                 msg.phoneRaw.contains(q, ignoreCase = true) ||
                 msg.otpCode.contains(q, ignoreCase = true) ||
                 (msg.recipientName?.contains(q, ignoreCase = true) == true) ||
+                (msg.externalMessageId?.contains(q, ignoreCase = true) == true) ||
                 msg.messageBody.contains(q, ignoreCase = true)
             matchesFilter && matchesQuery
         }
