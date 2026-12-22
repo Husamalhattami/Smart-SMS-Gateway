@@ -19,6 +19,7 @@ import com.example.ui.ReadyMessagesUiState
 import com.example.ui.ReadyRecipientMode
 import com.example.ui.ReadySendAttemptOutcome
 import com.example.ui.ReadySendPhase
+import com.example.ui.ReadySendStatus
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -321,19 +322,25 @@ class ReadyMessagesRobolectricTest {
         ManualSmsStatusTracker.onDeliveredBroadcast(
             messageId = outcome.status.localMessageId,
             attemptId = outcome.status.attemptId,
-            resultCode = Activity.RESULT_CANCELED
+            resultCode = Activity.RESULT_CANCELED,
+            partIndex = 0,
+            totalParts = 1,
+            isLastPart = true
         )
         assertEquals(ReadySendPhase.CARRIER_ACCEPTED, ManualSmsStatusTracker.latestStatus.value?.phase)
+        assertFalse(ManualSmsStatusTracker.latestStatus.value!!.phase.isConfirmedDelivered)
 
-        // Explicit RESULT_OK delivery report confirms delivery.
+        // Late RESULT_OK for a part already marked unconfirmed must NOT falsely flip to DELIVERED.
         ManualSmsStatusTracker.onDeliveredBroadcast(
             messageId = outcome.status.localMessageId,
             attemptId = outcome.status.attemptId,
-            resultCode = Activity.RESULT_OK
+            resultCode = Activity.RESULT_OK,
+            partIndex = 0,
+            totalParts = 1,
+            isLastPart = true
         )
-        val delivered = ManualSmsStatusTracker.latestStatus.value
-        assertEquals(ReadySendPhase.DELIVERED, delivered?.phase)
-        assertTrue(delivered!!.phase.isConfirmedDelivered)
+        assertEquals(ReadySendPhase.CARRIER_ACCEPTED, ManualSmsStatusTracker.latestStatus.value?.phase)
+        assertFalse(ManualSmsStatusTracker.latestStatus.value!!.phase.isConfirmedDelivered)
     }
 
     @Test
@@ -413,5 +420,252 @@ class ReadyMessagesRobolectricTest {
         } finally {
             db.close()
         }
+    }
+
+    @Test
+    fun singlePartDelivery_confirmsDeliveredOnlyWithMatchingAttemptId() {
+        val sender = ReadyMessageSender(dispatcher, timeProvider = { fakeClockMillis })
+        val outcome = sender.sendSingleMessage(
+            rawPhone = "0771234567",
+            recipientName = "سعيد",
+            templateName = "رسالة ترحيب بمستخدم جديد",
+            messageBody = "أهلاً بك يا سعيد",
+            subscriptionId = 1
+        ) as ReadySendAttemptOutcome.SubmittedToModem
+
+        // Missing or mismatched attemptId must be strictly ignored.
+        ManualSmsStatusTracker.onDeliveredBroadcast(
+            messageId = outcome.status.localMessageId,
+            attemptId = "",
+            resultCode = Activity.RESULT_OK,
+            partIndex = 0,
+            totalParts = 1,
+            isLastPart = true
+        )
+        ManualSmsStatusTracker.onDeliveredBroadcast(
+            messageId = outcome.status.localMessageId,
+            attemptId = "wrong-attempt-id",
+            resultCode = Activity.RESULT_OK,
+            partIndex = 0,
+            totalParts = 1,
+            isLastPart = true
+        )
+        assertEquals(ReadySendPhase.MODEM_ACCEPTED, ManualSmsStatusTracker.latestStatus.value?.phase)
+        assertFalse(ManualSmsStatusTracker.latestStatus.value!!.phase.isConfirmedDelivered)
+
+        // Matching single-part delivered broadcast marks DELIVERED.
+        ManualSmsStatusTracker.onDeliveredBroadcast(
+            messageId = outcome.status.localMessageId,
+            attemptId = outcome.status.attemptId,
+            resultCode = Activity.RESULT_OK,
+            partIndex = 0,
+            totalParts = 1,
+            isLastPart = true
+        )
+        val finalStatus = ManualSmsStatusTracker.latestStatus.value!!
+        assertEquals(ReadySendPhase.DELIVERED, finalStatus.phase)
+        assertTrue(finalStatus.phase.isConfirmedDelivered)
+        assertEquals(setOf(0), finalStatus.deliveredOkParts)
+    }
+
+    @Test
+    fun multipartDelivery_outOfOrderAndDuplicateReports_waitForAllUniqueParts() {
+        val sender = ReadyMessageSender(dispatcher, timeProvider = { fakeClockMillis })
+        val outcome = sender.sendSingleMessage(
+            rawPhone = "0772223344",
+            recipientName = "فهد",
+            templateName = "إشعار تفعيل الاشتراك",
+            messageBody = "رسالة طويلة جداً تتكون من ثلاثة أجزاء لاختبار تسليم جميع الأجزاء بشكل دقيق.",
+            subscriptionId = 2
+        ) as ReadySendAttemptOutcome.SubmittedToModem
+
+        val msgId = outcome.status.localMessageId
+        val attemptId = outcome.status.attemptId
+
+        // Sent reports arrive out of order: part 2 (isLastPart=true), then part 0, then part 1.
+        ManualSmsStatusTracker.onSentBroadcast(msgId, attemptId, Activity.RESULT_OK, -1, partIndex = 2, totalParts = 3, isLastPart = true)
+        assertEquals(ReadySendPhase.MODEM_ACCEPTED, ManualSmsStatusTracker.latestStatus.value?.phase)
+        ManualSmsStatusTracker.onSentBroadcast(msgId, attemptId, Activity.RESULT_OK, -1, partIndex = 0, totalParts = 3, isLastPart = false)
+        assertEquals(ReadySendPhase.MODEM_ACCEPTED, ManualSmsStatusTracker.latestStatus.value?.phase)
+        ManualSmsStatusTracker.onSentBroadcast(msgId, attemptId, Activity.RESULT_OK, -1, partIndex = 1, totalParts = 3, isLastPart = false)
+        assertEquals(ReadySendPhase.CARRIER_ACCEPTED, ManualSmsStatusTracker.latestStatus.value?.phase)
+
+        // Delivery report for last part (index 2) arrives first -> MUST NOT mark DELIVERED.
+        ManualSmsStatusTracker.onDeliveredBroadcast(msgId, attemptId, Activity.RESULT_OK, partIndex = 2, totalParts = 3, isLastPart = true)
+        assertEquals(ReadySendPhase.CARRIER_ACCEPTED, ManualSmsStatusTracker.latestStatus.value?.phase)
+        assertFalse(ManualSmsStatusTracker.latestStatus.value!!.phase.isConfirmedDelivered)
+
+        // Duplicate delivery reports for part 2 and part 0 -> still only 2 unique parts, NOT DELIVERED.
+        ManualSmsStatusTracker.onDeliveredBroadcast(msgId, attemptId, Activity.RESULT_OK, partIndex = 2, totalParts = 3, isLastPart = true)
+        ManualSmsStatusTracker.onDeliveredBroadcast(msgId, attemptId, Activity.RESULT_OK, partIndex = 0, totalParts = 3, isLastPart = false)
+        ManualSmsStatusTracker.onDeliveredBroadcast(msgId, attemptId, Activity.RESULT_OK, partIndex = 0, totalParts = 3, isLastPart = false)
+        assertEquals(setOf(0, 2), ManualSmsStatusTracker.latestStatus.value?.deliveredOkParts)
+        assertFalse(ManualSmsStatusTracker.latestStatus.value!!.phase.isConfirmedDelivered)
+
+        // Missing part 1 finally confirmed -> NOW all 3/3 parts confirmed -> DELIVERED.
+        ManualSmsStatusTracker.onDeliveredBroadcast(msgId, attemptId, Activity.RESULT_OK, partIndex = 1, totalParts = 3, isLastPart = false)
+        val delivered = ManualSmsStatusTracker.latestStatus.value!!
+        assertEquals(ReadySendPhase.DELIVERED, delivered.phase)
+        assertTrue(delivered.phase.isConfirmedDelivered)
+        assertEquals(3, delivered.totalParts)
+        assertEquals(setOf(0, 1, 2), delivered.deliveredOkParts)
+    }
+
+    @Test
+    fun multipartDelivery_whenOnePartFailsDelivery_neverMarksDelivered() {
+        val sender = ReadyMessageSender(dispatcher, timeProvider = { fakeClockMillis })
+        val outcome = sender.sendSingleMessage(
+            rawPhone = "0773334455",
+            recipientName = "طارق",
+            templateName = "إشعار استلام دفعة",
+            messageBody = "رسالة طويلة لاختبار فشل تسليم جزء واحد فقط من الرسالة متعددة الأجزاء.",
+            subscriptionId = 1
+        ) as ReadySendAttemptOutcome.SubmittedToModem
+
+        val msgId = outcome.status.localMessageId
+        val attemptId = outcome.status.attemptId
+
+        ManualSmsStatusTracker.onSentBroadcast(msgId, attemptId, Activity.RESULT_OK, -1, partIndex = 0, totalParts = 2, isLastPart = false)
+        ManualSmsStatusTracker.onSentBroadcast(msgId, attemptId, Activity.RESULT_OK, -1, partIndex = 1, totalParts = 2, isLastPart = true)
+
+        // Part 0 delivered OK, part 1 failed delivery.
+        ManualSmsStatusTracker.onDeliveredBroadcast(msgId, attemptId, Activity.RESULT_OK, partIndex = 0, totalParts = 2, isLastPart = false)
+        ManualSmsStatusTracker.onDeliveredBroadcast(msgId, attemptId, Activity.RESULT_CANCELED, partIndex = 1, totalParts = 2, isLastPart = true)
+
+        val incomplete = ManualSmsStatusTracker.latestStatus.value!!
+        assertEquals(ReadySendPhase.DELIVERY_INCOMPLETE, incomplete.phase)
+        assertFalse(incomplete.phase.isConfirmedDelivered)
+        assertEquals(setOf(0), incomplete.deliveredOkParts)
+        assertEquals(setOf(1), incomplete.deliveredFailedParts)
+        assertTrue(incomplete.detailArabic.contains("لا يمكن اعتبار الرسالة كاملة واصلة"))
+
+        // Even a late OK report for the failed part does not falsely mark DELIVERED.
+        ManualSmsStatusTracker.onDeliveredBroadcast(msgId, attemptId, Activity.RESULT_OK, partIndex = 1, totalParts = 2, isLastPart = true)
+        assertEquals(ReadySendPhase.DELIVERY_INCOMPLETE, ManualSmsStatusTracker.latestStatus.value?.phase)
+    }
+
+    @Test
+    fun multipartSentFailure_blocksDeliveredEvenIfOtherPartDeliversOk() {
+        val sender = ReadyMessageSender(dispatcher, timeProvider = { fakeClockMillis })
+        val outcome = sender.sendSingleMessage(
+            rawPhone = "0774445566",
+            recipientName = "عمر",
+            templateName = "رسالة إدارية عامة",
+            messageBody = "رسالة طويلة لاختبار فشل إرسال جزء عبر الشبكة.",
+            subscriptionId = 1
+        ) as ReadySendAttemptOutcome.SubmittedToModem
+
+        val msgId = outcome.status.localMessageId
+        val attemptId = outcome.status.attemptId
+
+        ManualSmsStatusTracker.onSentBroadcast(msgId, attemptId, Activity.RESULT_OK, -1, partIndex = 0, totalParts = 2, isLastPart = false)
+        ManualSmsStatusTracker.onSentBroadcast(
+            msgId,
+            attemptId,
+            SmsManager.RESULT_ERROR_NO_SERVICE,
+            -1,
+            partIndex = 1,
+            totalParts = 2,
+            isLastPart = true
+        )
+        assertEquals(ReadySendPhase.FAILED, ManualSmsStatusTracker.latestStatus.value?.phase)
+        assertTrue(ManualSmsStatusTracker.latestStatus.value!!.detailArabic.contains("لم تصل الرسالة كاملةً"))
+
+        // Even if part 0 is confirmed delivered, overall status stays FAILED.
+        ManualSmsStatusTracker.onDeliveredBroadcast(msgId, attemptId, Activity.RESULT_OK, partIndex = 0, totalParts = 2, isLastPart = false)
+        assertEquals(ReadySendPhase.FAILED, ManualSmsStatusTracker.latestStatus.value?.phase)
+        assertFalse(ManualSmsStatusTracker.latestStatus.value!!.phase.isConfirmedDelivered)
+    }
+
+    @Test
+    fun receiverForwardsPartIndexAndTotalPartsForManualDeliveredBroadcast() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val sender = ReadyMessageSender(dispatcher, timeProvider = { fakeClockMillis })
+        val outcome = sender.sendSingleMessage(
+            rawPhone = "0775556677",
+            recipientName = "ماجد",
+            templateName = "إشعار منح مكافأة",
+            messageBody = "رسالة اختبار بث متعدد الأجزاء.",
+            subscriptionId = 1
+        ) as ReadySendAttemptOutcome.SubmittedToModem
+
+        val msgId = outcome.status.localMessageId
+        val attemptId = outcome.status.attemptId
+
+        fun sendDelivered(partIndex: Int, totalParts: Int, isLastPart: Boolean, targetAttemptId: String) {
+            val receiver = SmsStatusReceiver()
+            val intent = Intent(SmsStatusReceiver.ACTION_SMS_DELIVERED).apply {
+                putExtra(SmsStatusReceiver.EXTRA_MESSAGE_ID, msgId)
+                putExtra(SmsStatusReceiver.EXTRA_ATTEMPT_ID, targetAttemptId)
+                putExtra(SmsStatusReceiver.EXTRA_PART_INDEX, partIndex)
+                putExtra(SmsStatusReceiver.EXTRA_TOTAL_PARTS, totalParts)
+                putExtra(SmsStatusReceiver.EXTRA_IS_LAST_PART, isLastPart)
+            }
+            context.sendOrderedBroadcast(intent, null, receiver, null, Activity.RESULT_OK, null, null)
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        }
+
+        // Send only part 1 (last part) of 2 -> receiver MUST pass partIndex=1, totalParts=2 so it does NOT mark DELIVERED.
+        sendDelivered(partIndex = 1, totalParts = 2, isLastPart = true, targetAttemptId = attemptId)
+        val deadline1 = System.currentTimeMillis() + 3_000L
+        while (ManualSmsStatusTracker.latestStatus.value?.deliveredOkParts?.contains(1) != true &&
+            System.currentTimeMillis() < deadline1
+        ) {
+            Thread.sleep(25)
+        }
+        assertEquals(setOf(1), ManualSmsStatusTracker.latestStatus.value?.deliveredOkParts)
+        assertEquals(2, ManualSmsStatusTracker.latestStatus.value?.totalParts)
+        assertFalse(ManualSmsStatusTracker.latestStatus.value!!.phase.isConfirmedDelivered)
+
+        // Wrong attemptId broadcast for part 0 must be ignored.
+        sendDelivered(partIndex = 0, totalParts = 2, isLastPart = false, targetAttemptId = "stale-attempt")
+        Thread.sleep(150)
+        assertEquals(setOf(1), ManualSmsStatusTracker.latestStatus.value?.deliveredOkParts)
+        assertFalse(ManualSmsStatusTracker.latestStatus.value!!.phase.isConfirmedDelivered)
+
+        // Real part 0 broadcast arrives -> now both parts delivered -> DELIVERED.
+        sendDelivered(partIndex = 0, totalParts = 2, isLastPart = false, targetAttemptId = attemptId)
+        val deadline2 = System.currentTimeMillis() + 3_000L
+        while (ManualSmsStatusTracker.latestStatus.value?.phase != ReadySendPhase.DELIVERED &&
+            System.currentTimeMillis() < deadline2
+        ) {
+            Thread.sleep(25)
+        }
+        assertEquals(ReadySendPhase.DELIVERED, ManualSmsStatusTracker.latestStatus.value?.phase)
+        assertEquals(setOf(0, 1), ManualSmsStatusTracker.latestStatus.value?.deliveredOkParts)
+    }
+
+    @Test
+    fun separateAttemptsForSameMessageId_doNotMixDeliveryReports() {
+        val msgId = "${ManualSmsStatusTracker.ID_PREFIX}shared-id"
+        val oldAttempt = ReadySendStatus(
+            localMessageId = msgId,
+            attemptId = "attempt-old",
+            recipientName = "رامي",
+            recipientPhone = "+967771234567",
+            templateName = "رسالة ترحيب",
+            messageText = "نص قديم",
+            phase = ReadySendPhase.MODEM_ACCEPTED,
+            detailArabic = "قُبلت في المودم",
+            subscriptionId = 1,
+            timestampMillis = fakeClockMillis
+        )
+        val newAttempt = oldAttempt.copy(
+            attemptId = "attempt-new",
+            messageText = "نص جديد",
+            timestampMillis = fakeClockMillis + 1_000L
+        )
+
+        ManualSmsStatusTracker.register(oldAttempt)
+        ManualSmsStatusTracker.register(newAttempt)
+
+        // Reports belonging to attempt-old must NOT affect attempt-new.
+        ManualSmsStatusTracker.onDeliveredBroadcast(msgId, "attempt-old", Activity.RESULT_OK, partIndex = 0, totalParts = 2, isLastPart = false)
+        ManualSmsStatusTracker.onDeliveredBroadcast(msgId, "attempt-old", Activity.RESULT_OK, partIndex = 1, totalParts = 2, isLastPart = true)
+
+        val current = ManualSmsStatusTracker.latestStatus.value!!
+        assertEquals("attempt-new", current.attemptId)
+        assertEquals(ReadySendPhase.MODEM_ACCEPTED, current.phase)
+        assertTrue(current.deliveredOkParts.isEmpty())
     }
 }

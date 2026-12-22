@@ -19,6 +19,8 @@ class SmsStatusReceiver : BroadcastReceiver() {
         val action = intent.action ?: return
         val resultCode = resultCode
         val isLastPart = intent.getBooleanExtra(EXTRA_IS_LAST_PART, true)
+        val partIndex = intent.getIntExtra(EXTRA_PART_INDEX, 0)
+        val totalParts = intent.getIntExtra(EXTRA_TOTAL_PARTS, 1)
         val errorCode = when {
             intent.hasExtra("errorCode") -> intent.getIntExtra("errorCode", -1)
             intent.hasExtra("android.telephony.extra.ERROR_CODE") ->
@@ -38,12 +40,17 @@ class SmsStatusReceiver : BroadcastReceiver() {
                             attemptId = attemptId,
                             resultCode = resultCode,
                             errorCode = errorCode,
+                            partIndex = partIndex,
+                            totalParts = totalParts,
                             isLastPart = isLastPart
                         )
                         ACTION_SMS_DELIVERED -> ManualSmsStatusTracker.onDeliveredBroadcast(
                             messageId = messageId,
                             attemptId = attemptId,
-                            resultCode = resultCode
+                            resultCode = resultCode,
+                            partIndex = partIndex,
+                            totalParts = totalParts,
+                            isLastPart = isLastPart
                         )
                     }
                 } else if (app != null) {

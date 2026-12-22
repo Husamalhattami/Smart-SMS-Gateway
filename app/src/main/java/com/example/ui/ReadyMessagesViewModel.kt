@@ -35,6 +35,7 @@ enum class ReadySendPhase(val labelArabic: String, val isConfirmedDelivered: Boo
     SUBMITTING("جاري تسليم الرسالة للشريحة…"),
     MODEM_ACCEPTED("قُبلت في المودم (لم يتأكد التسليم بعد)"),
     CARRIER_ACCEPTED("قُبلت من الشبكة (بانتظار تقرير التسليم)"),
+    DELIVERY_INCOMPLETE("لم يكتمل تسليم جميع الأجزاء"),
     DELIVERED("تم التسليم للمستلم", isConfirmedDelivered = true),
     FAILED("فشل الإرسال")
 }
@@ -50,7 +51,12 @@ data class ReadySendStatus(
     val detailArabic: String,
     val subscriptionId: Int,
     val timestampMillis: Long,
-    val isPermanentFailure: Boolean = false
+    val isPermanentFailure: Boolean = false,
+    val totalParts: Int = 1,
+    val sentOkParts: Set<Int> = emptySet(),
+    val sentFailedParts: Set<Int> = emptySet(),
+    val deliveredOkParts: Set<Int> = emptySet(),
+    val deliveredFailedParts: Set<Int> = emptySet()
 )
 
 /**
@@ -60,6 +66,7 @@ data class ReadySendStatus(
 object ManualSmsStatusTracker {
     const val ID_PREFIX = "manual:"
     private const val MAX_RECENT = 10
+    private val stateLock = Any()
 
     private val _latestStatus = MutableStateFlow<ReadySendStatus?>(null)
     val latestStatus: StateFlow<ReadySendStatus?> = _latestStatus.asStateFlow()
@@ -72,10 +79,12 @@ object ManualSmsStatusTracker {
     }
 
     fun register(status: ReadySendStatus) {
-        _latestStatus.value = status
-        _recentHistory.update { current ->
-            (listOf(status) + current.filterNot { it.localMessageId == status.localMessageId })
-                .take(MAX_RECENT)
+        synchronized(stateLock) {
+            _latestStatus.value = status
+            _recentHistory.update { current ->
+                (listOf(status) + current.filterNot { it.localMessageId == status.localMessageId })
+                    .take(MAX_RECENT)
+            }
         }
     }
 
@@ -84,33 +93,94 @@ object ManualSmsStatusTracker {
         attemptId: String?,
         resultCode: Int,
         errorCode: Int,
-        isLastPart: Boolean,
+        partIndex: Int = 0,
+        totalParts: Int = 1,
+        isLastPart: Boolean = true,
         nowMillis: Long = System.currentTimeMillis()
     ) {
-        if (!isManualMessageId(messageId)) return
-        updateMatchingAttempt(messageId, attemptId) { existing ->
-            if (existing.phase == ReadySendPhase.DELIVERED) return@updateMatchingAttempt existing
-            if (resultCode == Activity.RESULT_OK) {
-                if (!isLastPart) {
+        if (!isManualMessageId(messageId) || attemptId.isNullOrBlank()) return
+        synchronized(stateLock) {
+            updateMatchingAttempt(messageId, attemptId) { existing ->
+                val safeTotal = maxOf(existing.totalParts, totalParts.coerceAtLeast(1))
+                val safePartIndex = partIndex.takeIf { it in 0 until safeTotal }
+                    ?: return@updateMatchingAttempt existing
+
+                val updatedSentOk = if (resultCode == Activity.RESULT_OK) {
+                    existing.sentOkParts + safePartIndex
+                } else {
+                    existing.sentOkParts - safePartIndex
+                }
+                val updatedSentFailed = if (resultCode == Activity.RESULT_OK) {
+                    // Never erase an explicit failure if a different part already failed;
+                    // only remove this part if somehow retried cleanly under the same attempt.
+                    existing.sentFailedParts - safePartIndex
+                } else {
+                    existing.sentFailedParts + safePartIndex
+                }
+
+                if (resultCode == Activity.RESULT_OK) {
+                    val (nextPhase, nextDetail) = when {
+                        updatedSentFailed.isNotEmpty() -> {
+                            ReadySendPhase.FAILED to
+                                "فشل إرسال ${updatedSentFailed.size} من $safeTotal أجزاء (قُبل ${updatedSentOk.size} جزء فقط) — لم تُرسل الرسالة كاملةً."
+                        }
+                        existing.deliveredFailedParts.isNotEmpty() -> {
+                            val nextP = if (safeTotal > 1) ReadySendPhase.DELIVERY_INCOMPLETE else ReadySendPhase.CARRIER_ACCEPTED
+                            nextP to "تم تسليم ${existing.deliveredOkParts.size} من $safeTotal أجزاء، ولم يتأكد تسليم ${existing.deliveredFailedParts.size} جزء."
+                        }
+                        existing.deliveredOkParts.size >= safeTotal && !(safeTotal == 1 && !isLastPart) -> {
+                            val msg = if (safeTotal > 1) {
+                                "تم تأكيد وصول وتسليم جميع أجزاء الرسالة ($safeTotal/$safeTotal) إلى هاتف المستلم بنجاح."
+                            } else {
+                                "تم تأكيد وصول الرسالة وتسليمها إلى هاتف المستلم بنجاح."
+                            }
+                            ReadySendPhase.DELIVERED to msg
+                        }
+                        updatedSentOk.size >= safeTotal && !(safeTotal == 1 && !isLastPart) -> {
+                            val msg = if (safeTotal > 1) {
+                                "قبلت شبكة الاتصالات جميع أجزاء الرسالة ($safeTotal/$safeTotal)، لكن لم يصل تأكيد التسليم لجميع الأجزاء إلى هاتف المستلم بعد."
+                            } else {
+                                "قبلت شبكة الاتصالات الرسالة بنجاح (RESULT_OK)، لكن لم يصل تقرير تأكيد التسليم إلى هاتف المستلم بعد."
+                            }
+                            ReadySendPhase.CARRIER_ACCEPTED to msg
+                        }
+                        else -> {
+                            val msg = if (safeTotal > 1) {
+                                "تم قبول ${updatedSentOk.size} من $safeTotal أجزاء من شبكة الاتصالات، جاري استكمال بقية الأجزاء…"
+                            } else if (isLastPart) {
+                                "قبلت شبكة الاتصالات الرسالة بنجاح، بانتظار تأكيد التسليم."
+                            } else {
+                                "تم قبول جزء من الرسالة من شبكة الاتصالات، جاري استكمال بقية الأجزاء…"
+                            }
+                            ReadySendPhase.MODEM_ACCEPTED to msg
+                        }
+                    }
+
                     existing.copy(
-                        detailArabic = "تم قبول جزء من الرسالة من شبكة الاتصالات، جاري استكمال بقية الأجزاء…",
+                        phase = nextPhase,
+                        detailArabic = nextDetail,
+                        totalParts = safeTotal,
+                        sentOkParts = updatedSentOk,
+                        sentFailedParts = updatedSentFailed,
                         timestampMillis = nowMillis
                     )
                 } else {
+                    val reason = SmsStatusReceiver.mapResultCodeToArabicError(resultCode, errorCode)
+                    val detail = if (safeTotal > 1) {
+                        "فشل إرسال الجزء ${safePartIndex + 1} من $safeTotal (قُبل ${updatedSentOk.size}، فشل ${updatedSentFailed.size}) — لم تصل الرسالة كاملةً. $reason"
+                    } else {
+                        reason
+                    }
                     existing.copy(
-                        phase = ReadySendPhase.CARRIER_ACCEPTED,
-                        detailArabic = "قبلت شبكة الاتصالات الرسالة بنجاح (RESULT_OK)، لكن لم يصل تقرير تأكيد التسليم إلى هاتف المستلم بعد.",
+                        phase = ReadySendPhase.FAILED,
+                        detailArabic = detail,
+                        isPermanentFailure = existing.isPermanentFailure || SmsStatusReceiver.isPermanentFailure(resultCode),
+                        totalParts = safeTotal,
+                        sentOkParts = updatedSentOk,
+                        sentFailedParts = updatedSentFailed,
                         timestampMillis = nowMillis
                     )
                 }
-            } else {
-                val reason = SmsStatusReceiver.mapResultCodeToArabicError(resultCode, errorCode)
-                existing.copy(
-                    phase = ReadySendPhase.FAILED,
-                    detailArabic = reason,
-                    isPermanentFailure = SmsStatusReceiver.isPermanentFailure(resultCode),
-                    timestampMillis = nowMillis
-                )
             }
         }
     }
@@ -119,26 +189,90 @@ object ManualSmsStatusTracker {
         messageId: String,
         attemptId: String?,
         resultCode: Int,
+        partIndex: Int = 0,
+        totalParts: Int = 1,
+        isLastPart: Boolean = true,
         nowMillis: Long = System.currentTimeMillis()
     ) {
-        if (!isManualMessageId(messageId)) return
-        updateMatchingAttempt(messageId, attemptId) { existing ->
-            if (resultCode == Activity.RESULT_OK) {
-                existing.copy(
-                    phase = ReadySendPhase.DELIVERED,
-                    detailArabic = "تم تأكيد وصول الرسالة وتسليمها إلى هاتف المستلم بنجاح.",
-                    timestampMillis = nowMillis
-                )
-            } else {
-                // Non-OK delivery report does not mean the SMS failed to send; it simply wasn't confirmed.
-                val nextPhase = if (existing.phase == ReadySendPhase.FAILED) {
-                    ReadySendPhase.FAILED
+        if (!isManualMessageId(messageId) || attemptId.isNullOrBlank()) return
+        synchronized(stateLock) {
+            updateMatchingAttempt(messageId, attemptId) { existing ->
+                val safeTotal = maxOf(existing.totalParts, totalParts.coerceAtLeast(1))
+                val safePartIndex = partIndex.takeIf { it in 0 until safeTotal }
+                    ?: return@updateMatchingAttempt existing
+
+                val updatedDeliveredOk = if (resultCode == Activity.RESULT_OK) {
+                    if (safePartIndex in existing.deliveredFailedParts) {
+                        existing.deliveredOkParts
+                    } else {
+                        existing.deliveredOkParts + safePartIndex
+                    }
                 } else {
-                    ReadySendPhase.CARRIER_ACCEPTED
+                    existing.deliveredOkParts - safePartIndex
                 }
+                val updatedDeliveredFailed = if (resultCode == Activity.RESULT_OK) {
+                    existing.deliveredFailedParts
+                } else {
+                    existing.deliveredFailedParts + safePartIndex
+                }
+
+                val (nextPhase, nextDetail) = when {
+                    existing.sentFailedParts.isNotEmpty() || existing.phase == ReadySendPhase.FAILED -> {
+                        val failedInfo = if (safeTotal > 1) {
+                            "تعذّر اكتمال تسليم الرسالة: فشل إرسال ${existing.sentFailedParts.size} من $safeTotal أجزاء، وتأكد تسليم ${updatedDeliveredOk.size} جزء فقط."
+                        } else {
+                            existing.detailArabic
+                        }
+                        ReadySendPhase.FAILED to failedInfo
+                    }
+
+                    updatedDeliveredFailed.isNotEmpty() -> {
+                        if (safeTotal > 1) {
+                            val partLabel = if (resultCode != Activity.RESULT_OK) {
+                                "فشل أو لم يتأكد تسليم الجزء ${safePartIndex + 1} من $safeTotal"
+                            } else {
+                                "لم يتأكد تسليم جميع أجزاء الرسالة ($safeTotal)"
+                            }
+                            ReadySendPhase.DELIVERY_INCOMPLETE to
+                                "$partLabel (سُلّم ${updatedDeliveredOk.size}، فشل/غير مؤكد ${updatedDeliveredFailed.size}) — لا يمكن اعتبار الرسالة كاملة واصلة."
+                        } else if (resultCode == Activity.RESULT_CANCELED || existing.phase == ReadySendPhase.CARRIER_ACCEPTED) {
+                            ReadySendPhase.CARRIER_ACCEPTED to
+                                "لم يتم تأكيد تسليم الرسالة إلى هاتف المستلم من قِبل الشبكة (قد تكون الشبكة لا تدعم تقارير التسليم)."
+                        } else {
+                            ReadySendPhase.DELIVERY_INCOMPLETE to
+                                "فشل أو لم يتأكد تسليم الرسالة إلى هاتف المستلم (رمز التقرير: $resultCode)."
+                        }
+                    }
+
+                    updatedDeliveredOk.size >= safeTotal && !(safeTotal == 1 && !isLastPart) -> {
+                        val msg = if (safeTotal > 1) {
+                            "تم تأكيد وصول وتسليم جميع أجزاء الرسالة ($safeTotal/$safeTotal) إلى هاتف المستلم بنجاح."
+                        } else {
+                            "تم تأكيد وصول الرسالة وتسليمها إلى هاتف المستلم بنجاح."
+                        }
+                        ReadySendPhase.DELIVERED to msg
+                    }
+
+                    else -> {
+                        val fallbackPhase = when (existing.phase) {
+                            ReadySendPhase.CARRIER_ACCEPTED -> ReadySendPhase.CARRIER_ACCEPTED
+                            else -> ReadySendPhase.MODEM_ACCEPTED
+                        }
+                        val progressNote = if (isLastPart && safeTotal > 1) {
+                            "وصل تقرير الجزء الأخير، لكن تأكد تسليم ${updatedDeliveredOk.size} من $safeTotal أجزاء فقط — بانتظار تأكيد بقية الأجزاء."
+                        } else {
+                            "تم تأكيد تسليم ${updatedDeliveredOk.size} من $safeTotal أجزاء فقط — بانتظار تأكيد بقية الأجزاء."
+                        }
+                        fallbackPhase to progressNote
+                    }
+                }
+
                 existing.copy(
                     phase = nextPhase,
-                    detailArabic = "لم يتم تأكيد تسليم الرسالة إلى هاتف المستلم من قِبل الشبكة (قد تكون الشبكة لا تدعم تقارير التسليم).",
+                    detailArabic = nextDetail,
+                    totalParts = safeTotal,
+                    deliveredOkParts = updatedDeliveredOk,
+                    deliveredFailedParts = updatedDeliveredFailed,
                     timestampMillis = nowMillis
                 )
             }
@@ -147,12 +281,13 @@ object ManualSmsStatusTracker {
 
     private fun updateMatchingAttempt(
         messageId: String,
-        attemptId: String?,
+        attemptId: String,
         transform: (ReadySendStatus) -> ReadySendStatus
     ) {
         val matchesAttempt: (ReadySendStatus) -> Boolean = { item ->
             item.localMessageId == messageId &&
-                (attemptId.isNullOrBlank() || item.attemptId == attemptId)
+                item.attemptId.isNotBlank() &&
+                item.attemptId == attemptId
         }
 
         _recentHistory.update { list ->
@@ -164,12 +299,16 @@ object ManualSmsStatusTracker {
     }
 
     fun dismissLatest() {
-        _latestStatus.value = null
+        synchronized(stateLock) {
+            _latestStatus.value = null
+        }
     }
 
     fun clearAll() {
-        _latestStatus.value = null
-        _recentHistory.value = emptyList()
+        synchronized(stateLock) {
+            _latestStatus.value = null
+            _recentHistory.value = emptyList()
+        }
     }
 }
 

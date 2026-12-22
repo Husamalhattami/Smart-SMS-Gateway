@@ -1190,6 +1190,7 @@ private fun ReadySendStatusBanner(
         ReadySendPhase.DELIVERED -> GatewayTeal to Icons.Default.CheckCircle
         ReadySendPhase.CARRIER_ACCEPTED -> GatewayBlue to Icons.Default.HourglassTop
         ReadySendPhase.MODEM_ACCEPTED -> GatewayAmber to Icons.Default.HourglassTop
+        ReadySendPhase.DELIVERY_INCOMPLETE -> GatewayAmber to Icons.Default.WarningAmber
         ReadySendPhase.SUBMITTING -> GatewayPurpleBright to Icons.Default.HourglassTop
         ReadySendPhase.FAILED -> GatewayCoral to Icons.Default.ErrorOutline
         ReadySendPhase.IDLE -> MaterialTheme.colorScheme.onSurfaceVariant to Icons.Default.Description
@@ -1264,6 +1265,19 @@ private fun ReadySendStatusBanner(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface
             )
+            if (status.totalParts > 1) {
+                Text(
+                    text = "الأجزاء: سُلّم ${status.deliveredOkParts.size}/${status.totalParts} • قُبلت من الشبكة ${status.sentOkParts.size}/${status.totalParts}" +
+                        if (status.sentFailedParts.isNotEmpty() || status.deliveredFailedParts.isNotEmpty()) {
+                            " • فشل/غير مؤكد ${(status.sentFailedParts + status.deliveredFailedParts).size}"
+                        } else {
+                            ""
+                        },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = accent,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
             HorizontalDivider(color = borderColor.copy(alpha = 0.5f))
             Text(
                 text = status.messageText,
@@ -1302,7 +1316,7 @@ private fun RecentManualHistoryCard(
                 val color = when (item.phase) {
                     ReadySendPhase.DELIVERED -> GatewayTeal
                     ReadySendPhase.CARRIER_ACCEPTED -> GatewayBlue
-                    ReadySendPhase.MODEM_ACCEPTED, ReadySendPhase.SUBMITTING -> GatewayAmber
+                    ReadySendPhase.MODEM_ACCEPTED, ReadySendPhase.SUBMITTING, ReadySendPhase.DELIVERY_INCOMPLETE -> GatewayAmber
                     ReadySendPhase.FAILED -> GatewayCoral
                     ReadySendPhase.IDLE -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
