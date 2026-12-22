@@ -16,10 +16,12 @@ import com.example.sms.SmsStatusReceiver
 import com.example.ui.ManualSmsStatusTracker
 import com.example.ui.ReadyMessageSender
 import com.example.ui.ReadyMessagesUiState
+import com.example.ui.ReadyMessagesViewModel
 import com.example.ui.ReadyRecipientMode
 import com.example.ui.ReadySendAttemptOutcome
 import com.example.ui.ReadySendPhase
 import com.example.ui.ReadySendStatus
+import com.example.ui.formatMissingVariablesErrorArabic
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -173,10 +175,16 @@ class ReadyMessagesRobolectricTest {
             status = SubscriptionStatus.ACTIVE
         )
 
-        val validSubState = ReadyMessagesUiState(
+        val unfilledSubState = ReadyMessagesUiState(
             recipientMode = ReadyRecipientMode.SUBSCRIBER,
             selectedSubscriber = subscriber,
             hasSendSmsPermission = true
+        )
+        assertTrue(unfilledSubState.hasValidSingleRecipient)
+        assertFalse(unfilledSubState.canInitiateSend)
+
+        val validSubState = unfilledSubState.copy(
+            editableMessageText = "مرحباً خالد سالم، أهلاً بك في حساب العامل الذكي!"
         )
         assertTrue(validSubState.hasValidSingleRecipient)
         assertTrue(validSubState.canInitiateSend)
@@ -667,5 +675,157 @@ class ReadyMessagesRobolectricTest {
         assertEquals("attempt-new", current.attemptId)
         assertEquals(ReadySendPhase.MODEM_ACCEPTED, current.phase)
         assertTrue(current.deliveredOkParts.isEmpty())
+    }
+
+    @Test
+    fun unfilledVariables_blockCanInitiateSendAndShowArabicLabels() {
+        val subscriber = SubscriberInfo(
+            id = "sub-vars",
+            name = "سالم أحمد",
+            phoneRaw = "0771234567",
+            phoneNormalized = "+967771234567",
+            planName = "الذهبية",
+            startDateMillis = null,
+            endDateMillis = null,
+            startDateFormatted = "2026-01-01",
+            endDateFormatted = "2026-12-31",
+            daysRemaining = 30,
+            status = SubscriptionStatus.ACTIVE
+        )
+
+        val state = ReadyMessagesUiState(
+            recipientMode = ReadyRecipientMode.SUBSCRIBER,
+            selectedSubscriber = subscriber,
+            hasSendSmsPermission = true,
+            editableMessageText = "مرحباً {name}، باقتك {plan} بمبلغ {amount} حتى {date} ونقاطك {points}."
+        )
+
+        assertFalse(state.canInitiateSend)
+        assertEquals(listOf("name", "plan", "amount", "date", "points"), state.unfilledPlaceholders)
+
+        val err = state.missingVariablesErrorArabic!!
+        assertTrue(err.contains("اسم المستلم"))
+        assertTrue(err.contains("اسم الباقة / الخطة"))
+        assertTrue(err.contains("المبلغ"))
+        assertTrue(err.contains("التاريخ"))
+        assertTrue(err.contains("عدد النقاط / قيمة المكافأة"))
+        assertTrue(err.contains("تعبئة المتغيرات"))
+    }
+
+    @Test
+    fun deletedPlaceholderFromMessageText_doesNotBlockSending() {
+        val subscriber = SubscriberInfo(
+            id = "sub-del",
+            name = "علي",
+            phoneRaw = "0771234567",
+            phoneNormalized = "+967771234567",
+            planName = "الذهبية",
+            startDateMillis = null,
+            endDateMillis = null,
+            startDateFormatted = "2026-01-01",
+            endDateFormatted = "2026-12-31",
+            daysRemaining = 30,
+            status = SubscriptionStatus.ACTIVE
+        )
+
+        // User removed {name}, {plan}, {date} directly from the message body.
+        val editedBody = "مرحباً، تم تفعيل اشتراكك بنجاح. شكراً لتعاملك معنا."
+        val state = ReadyMessagesUiState(
+            recipientMode = ReadyRecipientMode.SUBSCRIBER,
+            selectedSubscriber = subscriber,
+            hasSendSmsPermission = true,
+            editableMessageText = editedBody,
+            isMessageManuallyEdited = true
+        )
+        assertTrue(state.unfilledPlaceholders.isEmpty())
+        assertTrue(state.canInitiateSend)
+
+        val sender = ReadyMessageSender(dispatcher, timeProvider = { fakeClockMillis })
+        val outcome = sender.sendSingleMessage(
+            rawPhone = "0771234567",
+            recipientName = "علي",
+            templateName = "إشعار تفعيل الاشتراك",
+            messageBody = editedBody,
+            subscriptionId = 1
+        )
+        assertTrue(outcome is ReadySendAttemptOutcome.SubmittedToModem)
+        assertEquals(1, dispatcher.calls.size)
+    }
+
+    @Test
+    fun sender_blocksBlankInvisibleAndUnfilledPlaceholderMessages() {
+        val sender = ReadyMessageSender(dispatcher, timeProvider = { fakeClockMillis })
+
+        listOf(
+            "",
+            "   \n\t  ",
+            "\u200B\uFEFF",
+            "مرحباً {name}، أهلاً بك.",
+            "مرحباً { name }، أهلاً بك.",
+            "تم دفع {amount} بتاريخ {date}.",
+            "لديك {points} في باقة {plan}.",
+            "قيمة {الاسم} مطلوبة.",
+            "متغير مخصص {unknown_key}.",
+            "متغير بشرطة {order-id}."
+        ).forEach { badBody ->
+            val outcome = sender.sendSingleMessage(
+                rawPhone = "0771234567",
+                recipientName = "أحمد",
+                templateName = "اختبار",
+                messageBody = badBody,
+                subscriptionId = 1
+            )
+            assertTrue("Expected blocked for body: '$badBody'", outcome is ReadySendAttemptOutcome.Blocked)
+        }
+
+        assertEquals(0, dispatcher.calls.size)
+
+        val formattedError = formatMissingVariablesErrorArabic(listOf("name", "amount"))
+        assertTrue(formattedError.contains("اسم المستلم ({name})"))
+        assertTrue(formattedError.contains("المبلغ ({amount})"))
+    }
+
+    @Test
+    fun viewModel_requestSendConfirmationAndConfirmAndSend_revalidateAndBlock() {
+        val app = ApplicationProvider.getApplicationContext<OtpGatewayApp>()
+        org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.SEND_SMS)
+
+        val vm = ReadyMessagesViewModel(app)
+        val paymentTemplate = ReadyMessageCatalog.findById("payment_received")!!
+        vm.selectTemplate(paymentTemplate)
+        vm.setRecipientMode(ReadyRecipientMode.MANUAL)
+        vm.setManualPhoneInput("0771234567")
+
+        // Unfilled placeholders block requestSendConfirmation.
+        vm.requestSendConfirmation()
+        assertFalse(vm.uiState.value.showConfirmDialog)
+        val reqErr = vm.uiState.value.validationError!!
+        assertTrue(reqErr.contains("اسم المستلم"))
+        assertTrue(reqErr.contains("المبلغ"))
+        assertTrue(reqErr.contains("التاريخ"))
+
+        // Calling confirmAndSend directly must ALSO re-validate and block!
+        vm.confirmAndSend()
+        assertFalse(vm.uiState.value.showConfirmDialog)
+        assertFalse(vm.uiState.value.isSending)
+        assertTrue(vm.uiState.value.validationError!!.contains("المبلغ"))
+
+        // Empty/whitespace message must ALSO be blocked in both methods.
+        vm.updateEditableMessage("   \u200B  ")
+        vm.requestSendConfirmation()
+        assertFalse(vm.uiState.value.showConfirmDialog)
+        assertTrue(vm.uiState.value.validationError!!.contains("فارغ"))
+
+        vm.confirmAndSend()
+        assertFalse(vm.uiState.value.showConfirmDialog)
+        assertTrue(vm.uiState.value.validationError!!.contains("فارغ"))
+
+        // Removing placeholders manually allows opening the confirmation dialog (never actually sending).
+        vm.updateEditableMessage("تم استلام دفعتك بنجاح، شكراً لتعاملك معنا.")
+        vm.requestSendConfirmation()
+        assertTrue(vm.uiState.value.showConfirmDialog)
+        assertEquals(null, vm.uiState.value.validationError)
+        vm.dismissSendConfirmation()
+        assertFalse(vm.uiState.value.showConfirmDialog)
     }
 }

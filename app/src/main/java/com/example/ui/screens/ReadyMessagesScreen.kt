@@ -812,14 +812,16 @@ private fun TemplateEditorCard(
 
             if (state.unfilledPlaceholders.isNotEmpty()) {
                 Surface(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("unfilled_variables_warning"),
                     color = GatewayAmber.copy(alpha = 0.14f),
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, GatewayAmber.copy(alpha = 0.4f))
+                    border = BorderStroke(1.dp, GatewayAmber.copy(alpha = 0.45f))
                 ) {
                     Row(
                         modifier = Modifier.padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(
@@ -828,12 +830,25 @@ private fun TemplateEditorCard(
                             tint = GatewayAmber,
                             modifier = Modifier.size(18.dp)
                         )
-                        Text(
-                            text = "متغيرات غير مملوءة بعد: " +
-                                state.unfilledPlaceholders.joinToString("، ") { "{$it}" },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "متغيرات ناقصة تمنع الإرسال:",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = GatewayAmber
+                            )
+                            Text(
+                                text = state.missingVariablesArabicLabels.joinToString("، "),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "يرجى تعبئة هذه المتغيرات في الحقول أعلاه قبل الإرسال، أو حذفها من نص الرسالة.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
@@ -1567,10 +1582,10 @@ private fun ConfirmReadyMessageDialog(
                 }
                 if (state.unfilledPlaceholders.isNotEmpty()) {
                     Text(
-                        text = "تنبيه: توجد متغيرات لم تُستبدل بعد (" +
-                            state.unfilledPlaceholders.joinToString("، ") { "{$it}" } + ").",
+                        text = state.missingVariablesErrorArabic.orEmpty(),
                         style = MaterialTheme.typography.labelSmall,
-                        color = GatewayAmber
+                        fontWeight = FontWeight.SemiBold,
+                        color = GatewayCoral
                     )
                 }
                 Text(
@@ -1583,7 +1598,9 @@ private fun ConfirmReadyMessageDialog(
         confirmButton = {
             Button(
                 onClick = onConfirm,
-                enabled = !state.isSending,
+                enabled = !state.isSending &&
+                    state.unfilledPlaceholders.isEmpty() &&
+                    com.example.util.PhoneNumberNormalizer.normalizeMessageFormatting(state.editableMessageText).isNotEmpty(),
                 modifier = Modifier.testTag("confirm_send_ready_message_button"),
                 colors = ButtonDefaults.buttonColors(containerColor = GatewayPurple)
             ) {

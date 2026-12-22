@@ -362,6 +362,13 @@ class ReadyMessageSender(
             return ReadySendAttemptOutcome.Blocked("نص الرسالة فارغ. يرجى اختيار قالب أو كتابة نص الرسالة.")
         }
 
+        val unfilledPlaceholders = findUnprocessedPlaceholders(normalizedBody)
+        if (unfilledPlaceholders.isNotEmpty()) {
+            return ReadySendAttemptOutcome.Blocked(
+                formatMissingVariablesErrorArabic(unfilledPlaceholders)
+            )
+        }
+
         if (!sendingInFlight.compareAndSet(false, true)) {
             return ReadySendAttemptOutcome.Blocked(
                 "توجد رسالة قيد الإرسال حالياً. يرجى الانتظار لحظة لمنع التكرار."
@@ -466,7 +473,18 @@ data class ReadyMessagesUiState(
     val validationError: String? = null
 ) {
     val unfilledPlaceholders: List<String>
-        get() = ReadyMessageCatalog.findUnfilledPlaceholders(editableMessageText)
+        get() = findUnprocessedPlaceholders(editableMessageText)
+
+    val missingVariablesArabicLabels: List<String>
+        get() = unfilledPlaceholders.map { key ->
+            val label = ReadyMessageCatalog.getVariableDefinition(key).labelArabic
+            "$label ({$key})"
+        }
+
+    val missingVariablesErrorArabic: String?
+        get() = unfilledPlaceholders
+            .takeIf { it.isNotEmpty() }
+            ?.let(::formatMissingVariablesErrorArabic)
 
     val smsSegmentCount: Int
         get() = ReadyMessageCatalog.estimateSmsSegments(editableMessageText)
@@ -497,7 +515,28 @@ data class ReadyMessagesUiState(
         get() = !isSending &&
             hasSendSmsPermission &&
             hasValidSingleRecipient &&
-            editableMessageText.trim().isNotEmpty()
+            PhoneNumberNormalizer.normalizeMessageFormatting(editableMessageText).isNotEmpty() &&
+            unfilledPlaceholders.isEmpty()
+}
+
+private val unprocessedPlaceholderRegex = Regex("\\{([^{}\\r\\n]{1,40})\\}")
+
+fun findUnprocessedPlaceholders(text: String): List<String> {
+    if (text.isEmpty()) return emptyList()
+    val fromCatalog = ReadyMessageCatalog.findUnfilledPlaceholders(text)
+    val extended = unprocessedPlaceholderRegex.findAll(text)
+        .map { it.groupValues[1].trim() }
+        .filter { it.isNotEmpty() }
+        .toList()
+    return (fromCatalog + extended).distinct()
+}
+
+fun formatMissingVariablesErrorArabic(placeholders: List<String>): String {
+    val labels = placeholders.map { key ->
+        val label = ReadyMessageCatalog.getVariableDefinition(key).labelArabic
+        "$label ({$key})"
+    }
+    return "يرجى تعبئة المتغيرات الناقصة قبل الإرسال: ${labels.joinToString("، ")}. يمكنك تعبئتها في الحقول أعلاه أو حذفها من نص الرسالة."
 }
 
 class ReadyMessagesViewModel(application: Application) : AndroidViewModel(application) {
@@ -728,8 +767,18 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
             _uiState.update { it.copy(validationError = phoneResult.reasonArabic) }
             return
         }
-        if (state.editableMessageText.trim().isEmpty()) {
-            _uiState.update { it.copy(validationError = "نص الرسالة فارغ.") }
+        val normalizedBody = PhoneNumberNormalizer.normalizeMessageFormatting(state.editableMessageText)
+        if (normalizedBody.isEmpty()) {
+            val msg = "نص الرسالة فارغ. يرجى اختيار قالب أو كتابة نص الرسالة."
+            _uiState.update { it.copy(validationError = msg) }
+            _snackbarEvents.tryEmit(msg)
+            return
+        }
+        val missingVars = findUnprocessedPlaceholders(normalizedBody)
+        if (missingVars.isNotEmpty()) {
+            val msg = formatMissingVariablesErrorArabic(missingVars)
+            _uiState.update { it.copy(validationError = msg) }
+            _snackbarEvents.tryEmit(msg)
             return
         }
 
@@ -744,15 +793,52 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
         val snapshot = _uiState.value
         if (snapshot.isSending) return
 
+        val hasPerm = app.smsDispatcher.hasSendSmsPermission()
+        if (!hasPerm) {
+            val msg = "صلاحية إرسال الرسائل (SEND_SMS) غير ممنوحة."
+            _uiState.update { it.copy(showConfirmDialog = false, hasSendSmsPermission = false, validationError = msg) }
+            _snackbarEvents.tryEmit(msg)
+            return
+        }
+
+        val phoneRaw = snapshot.resolvedRecipientPhoneRaw
+        if (phoneRaw.isBlank()) {
+            val msg = "يرجى اختيار مشترك واحد أو إدخال رقم هاتف صحيح أولاً."
+            _uiState.update { it.copy(showConfirmDialog = false, validationError = msg) }
+            _snackbarEvents.tryEmit(msg)
+            return
+        }
+        val phoneResult = PhoneNumberNormalizer.normalize(phoneRaw)
+        if (phoneResult is PhoneNormalizationResult.Invalid) {
+            _uiState.update { it.copy(showConfirmDialog = false, validationError = phoneResult.reasonArabic) }
+            _snackbarEvents.tryEmit(phoneResult.reasonArabic)
+            return
+        }
+
+        val normalizedBody = PhoneNumberNormalizer.normalizeMessageFormatting(snapshot.editableMessageText)
+        if (normalizedBody.isEmpty()) {
+            val msg = "نص الرسالة فارغ. يرجى اختيار قالب أو كتابة نص الرسالة."
+            _uiState.update { it.copy(showConfirmDialog = false, validationError = msg) }
+            _snackbarEvents.tryEmit(msg)
+            return
+        }
+        val missingVars = findUnprocessedPlaceholders(normalizedBody)
+        if (missingVars.isNotEmpty()) {
+            val msg = formatMissingVariablesErrorArabic(missingVars)
+            _uiState.update { it.copy(showConfirmDialog = false, validationError = msg) }
+            _snackbarEvents.tryEmit(msg)
+            return
+        }
+
         _uiState.update { it.copy(isSending = true, showConfirmDialog = false, validationError = null) }
 
         viewModelScope.launch {
             try {
                 val outcome = sender.sendSingleMessage(
-                    rawPhone = snapshot.resolvedRecipientPhoneRaw,
+                    rawPhone = phoneRaw,
                     recipientName = snapshot.resolvedRecipientName,
                     templateName = snapshot.selectedTemplate.name,
-                    messageBody = snapshot.editableMessageText,
+                    messageBody = normalizedBody,
                     subscriptionId = snapshot.selectedSubscriptionId
                 )
 
