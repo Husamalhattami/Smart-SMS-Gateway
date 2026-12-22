@@ -1,0 +1,647 @@
+package com.example.ui
+
+import android.app.Activity
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.OtpGatewayApp
+import com.example.data.remote.SubscriberInfo
+import com.example.data.templates.ReadyMessageCatalog
+import com.example.data.templates.ReadyMessageTemplate
+import com.example.data.templates.ReadyTemplateCategory
+import com.example.sms.ImmediateDispatchResult
+import com.example.sms.SmsDispatcher
+import com.example.sms.SmsStatusReceiver
+import com.example.util.PhoneNormalizationResult
+import com.example.util.PhoneNumberNormalizer
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+
+enum class ReadyRecipientMode(val labelArabic: String) {
+    SUBSCRIBER("من المشتركين"),
+    MANUAL("إدخال يدوي")
+}
+
+enum class ReadySendPhase(val labelArabic: String, val isConfirmedDelivered: Boolean = false) {
+    IDLE("جاهز للإرسال"),
+    SUBMITTING("جاري تسليم الرسالة للشريحة…"),
+    MODEM_ACCEPTED("قُبلت في المودم (لم يتأكد التسليم بعد)"),
+    CARRIER_ACCEPTED("قُبلت من الشبكة (بانتظار تقرير التسليم)"),
+    DELIVERED("تم التسليم للمستلم", isConfirmedDelivered = true),
+    FAILED("فشل الإرسال")
+}
+
+data class ReadySendStatus(
+    val localMessageId: String,
+    val attemptId: String,
+    val recipientName: String,
+    val recipientPhone: String,
+    val templateName: String,
+    val messageText: String,
+    val phase: ReadySendPhase,
+    val detailArabic: String,
+    val subscriptionId: Int,
+    val timestampMillis: Long,
+    val isPermanentFailure: Boolean = false
+)
+
+/**
+ * Isolated in-memory status tracker for one-off ready-made SMS messages.
+ * Completely separate from OTP tables, otp_requests, and OtpGatewayEngine.
+ */
+object ManualSmsStatusTracker {
+    const val ID_PREFIX = "manual:"
+    private const val MAX_RECENT = 10
+
+    private val _latestStatus = MutableStateFlow<ReadySendStatus?>(null)
+    val latestStatus: StateFlow<ReadySendStatus?> = _latestStatus.asStateFlow()
+
+    private val _recentHistory = MutableStateFlow<List<ReadySendStatus>>(emptyList())
+    val recentHistory: StateFlow<List<ReadySendStatus>> = _recentHistory.asStateFlow()
+
+    fun isManualMessageId(messageId: String?): Boolean {
+        return !messageId.isNullOrBlank() && messageId.startsWith(ID_PREFIX)
+    }
+
+    fun register(status: ReadySendStatus) {
+        _latestStatus.value = status
+        _recentHistory.update { current ->
+            (listOf(status) + current.filterNot { it.localMessageId == status.localMessageId })
+                .take(MAX_RECENT)
+        }
+    }
+
+    fun onSentBroadcast(
+        messageId: String,
+        attemptId: String?,
+        resultCode: Int,
+        errorCode: Int,
+        isLastPart: Boolean,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        if (!isManualMessageId(messageId)) return
+        updateMatchingAttempt(messageId, attemptId) { existing ->
+            if (existing.phase == ReadySendPhase.DELIVERED) return@updateMatchingAttempt existing
+            if (resultCode == Activity.RESULT_OK) {
+                if (!isLastPart) {
+                    existing.copy(
+                        detailArabic = "تم قبول جزء من الرسالة من شبكة الاتصالات، جاري استكمال بقية الأجزاء…",
+                        timestampMillis = nowMillis
+                    )
+                } else {
+                    existing.copy(
+                        phase = ReadySendPhase.CARRIER_ACCEPTED,
+                        detailArabic = "قبلت شبكة الاتصالات الرسالة بنجاح (RESULT_OK)، لكن لم يصل تقرير تأكيد التسليم إلى هاتف المستلم بعد.",
+                        timestampMillis = nowMillis
+                    )
+                }
+            } else {
+                val reason = SmsStatusReceiver.mapResultCodeToArabicError(resultCode, errorCode)
+                existing.copy(
+                    phase = ReadySendPhase.FAILED,
+                    detailArabic = reason,
+                    isPermanentFailure = SmsStatusReceiver.isPermanentFailure(resultCode),
+                    timestampMillis = nowMillis
+                )
+            }
+        }
+    }
+
+    fun onDeliveredBroadcast(
+        messageId: String,
+        attemptId: String?,
+        resultCode: Int,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        if (!isManualMessageId(messageId)) return
+        updateMatchingAttempt(messageId, attemptId) { existing ->
+            if (resultCode == Activity.RESULT_OK) {
+                existing.copy(
+                    phase = ReadySendPhase.DELIVERED,
+                    detailArabic = "تم تأكيد وصول الرسالة وتسليمها إلى هاتف المستلم بنجاح.",
+                    timestampMillis = nowMillis
+                )
+            } else {
+                // Non-OK delivery report does not mean the SMS failed to send; it simply wasn't confirmed.
+                val nextPhase = if (existing.phase == ReadySendPhase.FAILED) {
+                    ReadySendPhase.FAILED
+                } else {
+                    ReadySendPhase.CARRIER_ACCEPTED
+                }
+                existing.copy(
+                    phase = nextPhase,
+                    detailArabic = "لم يتم تأكيد تسليم الرسالة إلى هاتف المستلم من قِبل الشبكة (قد تكون الشبكة لا تدعم تقارير التسليم).",
+                    timestampMillis = nowMillis
+                )
+            }
+        }
+    }
+
+    private fun updateMatchingAttempt(
+        messageId: String,
+        attemptId: String?,
+        transform: (ReadySendStatus) -> ReadySendStatus
+    ) {
+        val matchesAttempt: (ReadySendStatus) -> Boolean = { item ->
+            item.localMessageId == messageId &&
+                (attemptId.isNullOrBlank() || item.attemptId == attemptId)
+        }
+
+        _recentHistory.update { list ->
+            list.map { item -> if (matchesAttempt(item)) transform(item) else item }
+        }
+        _latestStatus.update { current ->
+            if (current != null && matchesAttempt(current)) transform(current) else current
+        }
+    }
+
+    fun dismissLatest() {
+        _latestStatus.value = null
+    }
+
+    fun clearAll() {
+        _latestStatus.value = null
+        _recentHistory.value = emptyList()
+    }
+}
+
+sealed class ReadySendAttemptOutcome {
+    data class SubmittedToModem(val status: ReadySendStatus) : ReadySendAttemptOutcome()
+    data class Blocked(val reasonArabic: String) : ReadySendAttemptOutcome()
+    data class FailedImmediately(val status: ReadySendStatus) : ReadySendAttemptOutcome()
+}
+
+/**
+ * Pure, testable single-message dispatcher for ready-made templates.
+ * Enforces permission checks, PhoneNumberNormalizer validation, selected SIM routing,
+ * and strict duplicate-send prevention without touching OTP queues or Room tables.
+ */
+class ReadyMessageSender(
+    private val smsDispatcher: SmsDispatcher,
+    private val timeProvider: () -> Long = System::currentTimeMillis,
+    private val duplicateCooldownMillis: Long = DEFAULT_DUPLICATE_COOLDOWN_MS
+) {
+    private val sendingInFlight = AtomicBoolean(false)
+
+    @Volatile
+    private var lastSubmittedFingerprint: String? = null
+
+    @Volatile
+    private var lastSubmittedAtMillis: Long = 0L
+
+    fun sendSingleMessage(
+        rawPhone: String,
+        recipientName: String,
+        templateName: String,
+        messageBody: String,
+        subscriptionId: Int
+    ): ReadySendAttemptOutcome {
+        if (!smsDispatcher.hasSendSmsPermission()) {
+            return ReadySendAttemptOutcome.Blocked(
+                "صلاحية إرسال الرسائل (SEND_SMS) غير ممنوحة. يرجى منح الصلاحية أولاً."
+            )
+        }
+
+        val phoneResult = PhoneNumberNormalizer.normalize(rawPhone)
+        val destinationE164 = when (phoneResult) {
+            is PhoneNormalizationResult.Valid -> phoneResult.e164
+            is PhoneNormalizationResult.Invalid -> {
+                return ReadySendAttemptOutcome.Blocked(phoneResult.reasonArabic)
+            }
+        }
+
+        val normalizedBody = PhoneNumberNormalizer.normalizeMessageFormatting(messageBody)
+        if (normalizedBody.isBlank()) {
+            return ReadySendAttemptOutcome.Blocked("نص الرسالة فارغ. يرجى اختيار قالب أو كتابة نص الرسالة.")
+        }
+
+        if (!sendingInFlight.compareAndSet(false, true)) {
+            return ReadySendAttemptOutcome.Blocked(
+                "توجد رسالة قيد الإرسال حالياً. يرجى الانتظار لحظة لمنع التكرار."
+            )
+        }
+
+        val now = timeProvider()
+        val fingerprint = "$destinationE164\u0000$normalizedBody"
+        return try {
+            val prevFingerprint = lastSubmittedFingerprint
+            if (prevFingerprint == fingerprint &&
+                (now - lastSubmittedAtMillis) in 0 until duplicateCooldownMillis
+            ) {
+                return ReadySendAttemptOutcome.Blocked(
+                    "تم إرسال نفس الرسالة إلى هذا الرقم للتو. يرجى الانتظار بضع ثوانٍ لمنع الإرسال المكرر."
+                )
+            }
+
+            val localMessageId = "${ManualSmsStatusTracker.ID_PREFIX}${UUID.randomUUID()}"
+            val attemptId = UUID.randomUUID().toString()
+            val cleanRecipientName = recipientName.trim().ifBlank { destinationE164 }
+
+            val submittingStatus = ReadySendStatus(
+                localMessageId = localMessageId,
+                attemptId = attemptId,
+                recipientName = cleanRecipientName,
+                recipientPhone = destinationE164,
+                templateName = templateName,
+                messageText = normalizedBody,
+                phase = ReadySendPhase.SUBMITTING,
+                detailArabic = "جاري تمرير الرسالة إلى مودم الشريحة المختارة…",
+                subscriptionId = subscriptionId,
+                timestampMillis = now
+            )
+            ManualSmsStatusTracker.register(submittingStatus)
+
+            when (
+                val result = smsDispatcher.sendSms(
+                    localMessageId = localMessageId,
+                    destinationE164 = destinationE164,
+                    body = normalizedBody,
+                    subscriptionId = subscriptionId,
+                    attemptId = attemptId
+                )
+            ) {
+                is ImmediateDispatchResult.DispatchedToModem -> {
+                    lastSubmittedFingerprint = fingerprint
+                    lastSubmittedAtMillis = now
+                    val accepted = submittingStatus.copy(
+                        phase = ReadySendPhase.MODEM_ACCEPTED,
+                        detailArabic = "تم قبول طلب الإرسال من مودم الهاتف — لم يُؤكد الإرسال عبر الشبكة أو وصول الرسالة للمستلم بعد.",
+                        timestampMillis = timeProvider()
+                    )
+                    ManualSmsStatusTracker.register(accepted)
+                    ReadySendAttemptOutcome.SubmittedToModem(accepted)
+                }
+
+                is ImmediateDispatchResult.FailedImmediately -> {
+                    // Allow immediate retry after fixing the root cause.
+                    if (lastSubmittedFingerprint == fingerprint) {
+                        lastSubmittedFingerprint = null
+                    }
+                    val failed = submittingStatus.copy(
+                        phase = ReadySendPhase.FAILED,
+                        detailArabic = result.reasonArabic,
+                        isPermanentFailure = result.isPermanent,
+                        timestampMillis = timeProvider()
+                    )
+                    ManualSmsStatusTracker.register(failed)
+                    ReadySendAttemptOutcome.FailedImmediately(failed)
+                }
+            }
+        } finally {
+            sendingInFlight.set(false)
+        }
+    }
+
+    companion object {
+        const val DEFAULT_DUPLICATE_COOLDOWN_MS = 10_000L
+    }
+}
+
+data class ReadyMessagesUiState(
+    val selectedCategory: ReadyTemplateCategory = ReadyTemplateCategory.ALL,
+    val searchQuery: String = "",
+    val templates: List<ReadyMessageTemplate> = ReadyMessageCatalog.templates,
+    val selectedTemplate: ReadyMessageTemplate = ReadyMessageCatalog.templates.first(),
+    val variableValues: Map<String, String> = emptyMap(),
+    val editableMessageText: String = ReadyMessageCatalog.templates.first().body,
+    val isMessageManuallyEdited: Boolean = false,
+    val recipientMode: ReadyRecipientMode = ReadyRecipientMode.SUBSCRIBER,
+    val selectedSubscriber: SubscriberInfo? = null,
+    val manualRecipientName: String = "",
+    val manualPhoneInput: String = "",
+    val hasSendSmsPermission: Boolean = false,
+    val selectedSubscriptionId: Int = -1,
+    val selectedSimLabel: String = "الشريحة الافتراضية",
+    val isSending: Boolean = false,
+    val showConfirmDialog: Boolean = false,
+    val latestSendStatus: ReadySendStatus? = null,
+    val recentHistory: List<ReadySendStatus> = emptyList(),
+    val validationError: String? = null
+) {
+    val unfilledPlaceholders: List<String>
+        get() = ReadyMessageCatalog.findUnfilledPlaceholders(editableMessageText)
+
+    val smsSegmentCount: Int
+        get() = ReadyMessageCatalog.estimateSmsSegments(editableMessageText)
+
+    val resolvedRecipientPhoneRaw: String
+        get() = when (recipientMode) {
+            ReadyRecipientMode.SUBSCRIBER -> selectedSubscriber?.phoneNormalized ?: selectedSubscriber?.phoneRaw.orEmpty()
+            ReadyRecipientMode.MANUAL -> manualPhoneInput
+        }
+
+    val resolvedRecipientPhoneResult: PhoneNormalizationResult?
+        get() {
+            val raw = resolvedRecipientPhoneRaw
+            if (raw.isBlank()) return null
+            return PhoneNumberNormalizer.normalize(raw)
+        }
+
+    val resolvedRecipientName: String
+        get() = when (recipientMode) {
+            ReadyRecipientMode.SUBSCRIBER -> selectedSubscriber?.name?.trim().orEmpty()
+            ReadyRecipientMode.MANUAL -> manualRecipientName.trim()
+        }
+
+    val hasValidSingleRecipient: Boolean
+        get() = resolvedRecipientPhoneResult is PhoneNormalizationResult.Valid
+
+    val canInitiateSend: Boolean
+        get() = !isSending &&
+            hasSendSmsPermission &&
+            hasValidSingleRecipient &&
+            editableMessageText.trim().isNotEmpty()
+}
+
+class ReadyMessagesViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as OtpGatewayApp
+    private val sender = ReadyMessageSender(smsDispatcher = app.smsDispatcher)
+
+    private val _uiState = MutableStateFlow(
+        ReadyMessagesUiState(
+            hasSendSmsPermission = app.smsDispatcher.hasSendSmsPermission()
+        )
+    )
+    val uiState: StateFlow<ReadyMessagesUiState> = _uiState.asStateFlow()
+
+    private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
+
+    init {
+        viewModelScope.launch {
+            app.preferences.configFlow.collect { config ->
+                val label = app.simCardManager.resolveSimLabel(config.selectedSubscriptionId)
+                _uiState.update {
+                    it.copy(
+                        selectedSubscriptionId = config.selectedSubscriptionId,
+                        selectedSimLabel = label
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            ManualSmsStatusTracker.latestStatus.collect { status ->
+                _uiState.update { it.copy(latestSendStatus = status) }
+            }
+        }
+
+        viewModelScope.launch {
+            ManualSmsStatusTracker.recentHistory.collect { history ->
+                _uiState.update { it.copy(recentHistory = history) }
+            }
+        }
+    }
+
+    fun refreshEnvironment() {
+        val hasPerm = app.smsDispatcher.hasSendSmsPermission()
+        val label = app.simCardManager.resolveSimLabel(_uiState.value.selectedSubscriptionId)
+        _uiState.update {
+            it.copy(
+                hasSendSmsPermission = hasPerm,
+                selectedSimLabel = label
+            )
+        }
+    }
+
+    fun selectCategory(category: ReadyTemplateCategory) {
+        _uiState.update { state ->
+            state.copy(
+                selectedCategory = category,
+                templates = ReadyMessageCatalog.filterTemplates(category, state.searchQuery)
+            )
+        }
+    }
+
+    fun setSearchQuery(query: String) {
+        _uiState.update { state ->
+            state.copy(
+                searchQuery = query,
+                templates = ReadyMessageCatalog.filterTemplates(state.selectedCategory, query)
+            )
+        }
+    }
+
+    fun selectTemplate(template: ReadyMessageTemplate) {
+        _uiState.update { state ->
+            val rendered = ReadyMessageCatalog.renderTemplate(template.body, state.variableValues)
+            state.copy(
+                selectedTemplate = template,
+                editableMessageText = rendered,
+                isMessageManuallyEdited = false,
+                validationError = null
+            )
+        }
+    }
+
+    fun updateVariable(key: String, value: String) {
+        _uiState.update { state ->
+            val updatedVars = state.variableValues.toMutableMap().apply {
+                put(key, value)
+            }
+            val nextText = if (state.isMessageManuallyEdited) {
+                state.editableMessageText
+            } else {
+                ReadyMessageCatalog.renderTemplate(state.selectedTemplate.body, updatedVars)
+            }
+            state.copy(
+                variableValues = updatedVars,
+                editableMessageText = nextText,
+                validationError = null
+            )
+        }
+    }
+
+    fun updateEditableMessage(text: String) {
+        _uiState.update { state ->
+            state.copy(
+                editableMessageText = text,
+                isMessageManuallyEdited = true,
+                validationError = null
+            )
+        }
+    }
+
+    fun resetMessageToTemplate() {
+        _uiState.update { state ->
+            val rendered = ReadyMessageCatalog.renderTemplate(
+                state.selectedTemplate.body,
+                state.variableValues
+            )
+            state.copy(
+                editableMessageText = rendered,
+                isMessageManuallyEdited = false,
+                validationError = null
+            )
+        }
+    }
+
+    fun setRecipientMode(mode: ReadyRecipientMode) {
+        _uiState.update {
+            it.copy(
+                recipientMode = mode,
+                validationError = null
+            )
+        }
+    }
+
+    fun selectSubscriber(subscriber: SubscriberInfo) {
+        _uiState.update { state ->
+            val updatedVars = state.variableValues.toMutableMap()
+            val prevSub = state.selectedSubscriber
+
+            val nextName = subscriber.name.trim()
+            if (nextName.isNotEmpty() &&
+                (updatedVars["name"].isNullOrBlank() || updatedVars["name"] == prevSub?.name?.trim())
+            ) {
+                updatedVars["name"] = nextName
+            }
+
+            val nextPlan = subscriber.planName.trim()
+            if (nextPlan.isNotEmpty() && nextPlan != "بدون باقة" && nextPlan != "—" &&
+                (updatedVars["plan"].isNullOrBlank() || updatedVars["plan"] == prevSub?.planName?.trim())
+            ) {
+                updatedVars["plan"] = nextPlan
+            }
+
+            val nextDate = subscriber.endDateFormatted.trim()
+            if (nextDate.isNotEmpty() && nextDate != "—" && nextDate != "غير محدد" &&
+                (updatedVars["date"].isNullOrBlank() || updatedVars["date"] == prevSub?.endDateFormatted?.trim())
+            ) {
+                updatedVars["date"] = nextDate
+            }
+
+            val nextText = if (state.isMessageManuallyEdited) {
+                state.editableMessageText
+            } else {
+                ReadyMessageCatalog.renderTemplate(state.selectedTemplate.body, updatedVars)
+            }
+
+            state.copy(
+                recipientMode = ReadyRecipientMode.SUBSCRIBER,
+                selectedSubscriber = subscriber,
+                variableValues = updatedVars,
+                editableMessageText = nextText,
+                validationError = null
+            )
+        }
+    }
+
+    fun clearSelectedSubscriber() {
+        _uiState.update { it.copy(selectedSubscriber = null, validationError = null) }
+    }
+
+    fun setManualRecipientName(name: String) {
+        _uiState.update { state ->
+            val updatedVars = state.variableValues.toMutableMap()
+            val prevName = state.manualRecipientName.trim()
+            val cleanName = name.trim()
+            if (updatedVars["name"].isNullOrBlank() || updatedVars["name"] == prevName) {
+                updatedVars["name"] = cleanName
+            }
+            val nextText = if (state.isMessageManuallyEdited) {
+                state.editableMessageText
+            } else {
+                ReadyMessageCatalog.renderTemplate(state.selectedTemplate.body, updatedVars)
+            }
+            state.copy(
+                manualRecipientName = name,
+                variableValues = updatedVars,
+                editableMessageText = nextText,
+                validationError = null
+            )
+        }
+    }
+
+    fun setManualPhoneInput(phone: String) {
+        _uiState.update { it.copy(manualPhoneInput = phone, validationError = null) }
+    }
+
+    fun requestSendConfirmation() {
+        val hasPerm = app.smsDispatcher.hasSendSmsPermission()
+        val state = _uiState.value.copy(hasSendSmsPermission = hasPerm)
+        _uiState.update { it.copy(hasSendSmsPermission = hasPerm) }
+
+        if (state.isSending) return
+        if (!hasPerm) {
+            val msg = "صلاحية إرسال الرسائل (SEND_SMS) غير ممنوحة."
+            _uiState.update { it.copy(validationError = msg) }
+            _snackbarEvents.tryEmit(msg)
+            return
+        }
+        val phoneRaw = state.resolvedRecipientPhoneRaw
+        if (phoneRaw.isBlank()) {
+            val msg = "يرجى اختيار مشترك واحد أو إدخال رقم هاتف صحيح أولاً."
+            _uiState.update { it.copy(validationError = msg) }
+            return
+        }
+        val phoneResult = PhoneNumberNormalizer.normalize(phoneRaw)
+        if (phoneResult is PhoneNormalizationResult.Invalid) {
+            _uiState.update { it.copy(validationError = phoneResult.reasonArabic) }
+            return
+        }
+        if (state.editableMessageText.trim().isEmpty()) {
+            _uiState.update { it.copy(validationError = "نص الرسالة فارغ.") }
+            return
+        }
+
+        _uiState.update { it.copy(showConfirmDialog = true, validationError = null) }
+    }
+
+    fun dismissSendConfirmation() {
+        _uiState.update { it.copy(showConfirmDialog = false) }
+    }
+
+    fun confirmAndSend() {
+        val snapshot = _uiState.value
+        if (snapshot.isSending) return
+
+        _uiState.update { it.copy(isSending = true, showConfirmDialog = false, validationError = null) }
+
+        viewModelScope.launch {
+            try {
+                val outcome = sender.sendSingleMessage(
+                    rawPhone = snapshot.resolvedRecipientPhoneRaw,
+                    recipientName = snapshot.resolvedRecipientName,
+                    templateName = snapshot.selectedTemplate.name,
+                    messageBody = snapshot.editableMessageText,
+                    subscriptionId = snapshot.selectedSubscriptionId
+                )
+
+                when (outcome) {
+                    is ReadySendAttemptOutcome.SubmittedToModem -> {
+                        _snackbarEvents.tryEmit("تم تمرير الرسالة للمودم — بانتظار تأكيد الشبكة والتسليم")
+                    }
+                    is ReadySendAttemptOutcome.Blocked -> {
+                        _uiState.update { it.copy(validationError = outcome.reasonArabic) }
+                        _snackbarEvents.tryEmit(outcome.reasonArabic)
+                    }
+                    is ReadySendAttemptOutcome.FailedImmediately -> {
+                        _uiState.update { it.copy(validationError = outcome.status.detailArabic) }
+                        _snackbarEvents.tryEmit("فشل إرسال الرسالة: ${outcome.status.detailArabic}")
+                    }
+                }
+            } finally {
+                _uiState.update {
+                    it.copy(
+                        isSending = false,
+                        hasSendSmsPermission = app.smsDispatcher.hasSendSmsPermission()
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissStatusBanner() {
+        ManualSmsStatusTracker.dismissLatest()
+    }
+}

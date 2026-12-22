@@ -30,12 +30,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.Dashboard
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.Settings
@@ -85,6 +87,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.GatewayViewModel
+import com.example.ui.ReadyMessagesViewModel
 import com.example.ui.SubscribersViewModel
 import com.example.ui.components.CoordinationSqlGuideDialog
 import com.example.ui.components.EdgeFunctionGuideDialog
@@ -93,6 +96,7 @@ import com.example.ui.components.SupabaseSqlGuideDialog
 import com.example.ui.screens.CampaignsScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.LogsScreen
+import com.example.ui.screens.ReadyMessagesScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SubscribersScreen
 import androidx.compose.ui.graphics.luminance
@@ -112,6 +116,7 @@ enum class AppTab(
     DASHBOARD("الرئيسية", Icons.Filled.Dashboard, Icons.Outlined.Dashboard, "tab_dashboard"),
     SUBSCRIBERS("المشتركون", Icons.Filled.People, Icons.Outlined.People, "tab_subscribers"),
     CAMPAIGNS("الحملات", Icons.Filled.Campaign, Icons.Outlined.Campaign, "tab_campaigns"),
+    READY_MESSAGES("الجاهزة", Icons.Filled.Description, Icons.Outlined.Description, "tab_ready_messages"),
     LOGS("السجل", Icons.Filled.History, Icons.Outlined.History, "tab_logs"),
     SETTINGS("الإعدادات", Icons.Filled.Settings, Icons.Outlined.Settings, "tab_settings")
 }
@@ -137,10 +142,12 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun OtpGatewayRootScreen(
     viewModel: GatewayViewModel = viewModel(),
-    subscribersViewModel: SubscribersViewModel = viewModel()
+    subscribersViewModel: SubscribersViewModel = viewModel(),
+    readyMessagesViewModel: ReadyMessagesViewModel = viewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val subState by subscribersViewModel.uiState.collectAsStateWithLifecycle()
+    val readyState by readyMessagesViewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -161,6 +168,7 @@ fun OtpGatewayRootScreen(
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshEnvironment()
                 subscribersViewModel.refreshSims()
+                readyMessagesViewModel.refreshEnvironment()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -179,9 +187,18 @@ fun OtpGatewayRootScreen(
         }
     }
 
+    LaunchedEffect(Unit) {
+        readyMessagesViewModel.snackbarEvents.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
     val sendSmsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { viewModel.refreshEnvironment() }
+    ) {
+        viewModel.refreshEnvironment()
+        readyMessagesViewModel.refreshEnvironment()
+    }
 
     val phoneStateLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -460,6 +477,27 @@ fun OtpGatewayRootScreen(
                             onOpenCampaignDetails = subscribersViewModel::openCampaignDetails,
                             onCloseCampaignDetails = subscribersViewModel::closeCampaignDetails,
                             onRetryMessage = subscribersViewModel::retryMessage
+                        )
+
+                        AppTab.READY_MESSAGES -> ReadyMessagesScreen(
+                            state = readyState,
+                            subscribers = subState.subscribers,
+                            onCategorySelected = readyMessagesViewModel::selectCategory,
+                            onSearchChanged = readyMessagesViewModel::setSearchQuery,
+                            onTemplateSelected = readyMessagesViewModel::selectTemplate,
+                            onVariableChanged = readyMessagesViewModel::updateVariable,
+                            onMessageTextChanged = readyMessagesViewModel::updateEditableMessage,
+                            onResetMessageText = readyMessagesViewModel::resetMessageToTemplate,
+                            onRecipientModeChanged = readyMessagesViewModel::setRecipientMode,
+                            onSubscriberSelected = readyMessagesViewModel::selectSubscriber,
+                            onClearSubscriber = readyMessagesViewModel::clearSelectedSubscriber,
+                            onManualNameChanged = readyMessagesViewModel::setManualRecipientName,
+                            onManualPhoneChanged = readyMessagesViewModel::setManualPhoneInput,
+                            onRequestSendSmsPermission = { sendSmsLauncher.launch(Manifest.permission.SEND_SMS) },
+                            onRequestSend = readyMessagesViewModel::requestSendConfirmation,
+                            onDismissConfirmDialog = readyMessagesViewModel::dismissSendConfirmation,
+                            onConfirmSend = readyMessagesViewModel::confirmAndSend,
+                            onDismissStatusBanner = readyMessagesViewModel::dismissStatusBanner
                         )
 
                         AppTab.LOGS -> LogsScreen(

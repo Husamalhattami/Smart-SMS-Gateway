@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.telephony.SmsManager
 import com.example.OtpGatewayApp
+import com.example.ui.ManualSmsStatusTracker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -30,7 +31,22 @@ class SmsStatusReceiver : BroadcastReceiver() {
 
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                if (app != null) {
+                if (ManualSmsStatusTracker.isManualMessageId(messageId)) {
+                    when (action) {
+                        ACTION_SMS_SENT -> ManualSmsStatusTracker.onSentBroadcast(
+                            messageId = messageId,
+                            attemptId = attemptId,
+                            resultCode = resultCode,
+                            errorCode = errorCode,
+                            isLastPart = isLastPart
+                        )
+                        ACTION_SMS_DELIVERED -> ManualSmsStatusTracker.onDeliveredBroadcast(
+                            messageId = messageId,
+                            attemptId = attemptId,
+                            resultCode = resultCode
+                        )
+                    }
+                } else if (app != null) {
                     when (action) {
                         ACTION_SMS_SENT -> {
                             app.engine.handleSentBroadcast(
