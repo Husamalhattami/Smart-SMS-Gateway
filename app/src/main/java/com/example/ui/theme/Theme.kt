@@ -1,6 +1,5 @@
 package com.example.ui.theme
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -37,41 +36,41 @@ private val LightColorScheme = lightColorScheme(
 )
 
 private val DarkColorScheme = darkColorScheme(
-    primary = CobaltPrimaryLight,
-    onPrimary = ObsidianInk,
-    primaryContainer = CobaltContainerDark,
-    onPrimaryContainer = OnCobaltContainerDark,
-    secondary = Color(0xFF34D399),
-    onSecondary = Color(0xFF022C22),
-    secondaryContainer = EmeraldContainerDark,
-    onSecondaryContainer = OnEmeraldContainerDark,
-    tertiary = Color(0xFFFBBF24),
-    onTertiary = Color(0xFF271700),
+    primary = GatewayPurple,
+    onPrimary = Color.White,
+    primaryContainer = GatewayPurpleContainerDark,
+    onPrimaryContainer = OnGatewayPurpleContainerDark,
+    secondary = GatewayTeal,
+    onSecondary = Color(0xFF04261F),
+    secondaryContainer = GatewayTealContainerDark,
+    onSecondaryContainer = OnGatewayTealContainerDark,
+    tertiary = GatewayAmber,
+    onTertiary = Color(0xFF2B1800),
     tertiaryContainer = AmberContainerDark,
     onTertiaryContainer = OnAmberContainerDark,
-    error = Color(0xFFFB7185),
-    onError = Color(0xFF4C0519),
+    error = GatewayCoral,
+    onError = Color(0xFF3E0B15),
     errorContainer = CrimsonContainerDark,
     onErrorContainer = OnCrimsonContainerDark,
-    background = SurfaceBgDark,
+    background = NavyBackground,
     onBackground = OnSurfaceDark,
-    surface = SurfaceCardDark,
+    surface = NavyCard,
     onSurface = OnSurfaceDark,
-    surfaceVariant = SurfaceVariantDark,
+    surfaceVariant = NavySurfaceInner,
     onSurfaceVariant = OnSurfaceMutedDark,
-    outline = OutlineDark
+    outline = NavyBorder
 )
 
 val AppShapes = Shapes(
     small = RoundedCornerShape(12.dp),
     medium = RoundedCornerShape(18.dp),
-    large = RoundedCornerShape(24.dp),
-    extraLarge = RoundedCornerShape(30.dp)
+    large = RoundedCornerShape(22.dp),
+    extraLarge = RoundedCornerShape(28.dp)
 )
 
 @Composable
 fun OtpGatewayTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = true,
     content: @Composable () -> Unit
 ) {
     val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme

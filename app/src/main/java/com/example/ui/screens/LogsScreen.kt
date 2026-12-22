@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -36,12 +37,18 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.ui.GatewayUiState
 import com.example.ui.LogFilter
 import com.example.ui.components.OtpMessageCard
+import com.example.ui.theme.GatewayAmber
+import com.example.ui.theme.GatewayCoral
+import com.example.ui.theme.GatewayPurple
+import com.example.ui.theme.GatewayTeal
+import com.example.ui.theme.JetBrainsMonoFamily
 
 @Composable
 fun LogsScreen(
@@ -63,9 +70,10 @@ fun LogsScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = 680.dp)
-                .padding(top = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(top = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Header matching mockup #4 («سجل الإرسال»)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -76,24 +84,26 @@ fun LogsScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
+                        color = GatewayPurple.copy(alpha = 0.16f),
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.size(38.dp)
+                        border = BorderStroke(1.dp, GatewayPurple.copy(alpha = 0.35f)),
+                        modifier = Modifier.size(40.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = Icons.Default.History,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp)
+                                tint = GatewayPurple,
+                                modifier = Modifier.size(21.dp)
                             )
                         }
                     }
                     Column {
                         Text(
-                            text = "سجل الرسائل",
+                            text = "سجل الإرسال",
                             style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
                             text = "${state.filteredMessages.size} سجل مطابق للعرض",
@@ -110,58 +120,133 @@ fun LogsScreen(
                         Icon(
                             imageVector = Icons.Default.DeleteSweep,
                             contentDescription = null,
+                            tint = GatewayCoral,
                             modifier = Modifier.size(18.dp)
                         )
-                        Spacer(modifier = Modifier.size(4.dp))
-                        Text("مسح المرسلة")
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "مسح المرسلة",
+                            color = GatewayCoral,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             }
 
+            // Compact live counts strip (strictly real state.counts)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                LogMiniCountPill(
+                    label = "مرسلة",
+                    count = state.counts.sentCount,
+                    accent = GatewayTeal,
+                    modifier = Modifier.weight(1f)
+                )
+                LogMiniCountPill(
+                    label = "معلقة",
+                    count = state.counts.pendingCount,
+                    accent = GatewayAmber,
+                    modifier = Modifier.weight(1f)
+                )
+                LogMiniCountPill(
+                    label = "فاشلة",
+                    count = state.counts.failedCount,
+                    accent = GatewayCoral,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            // Recessed dark search input
             OutlinedTextField(
                 value = state.searchQuery,
                 onValueChange = onSearchChanged,
-                placeholder = { Text("ابحث بالاسم أو رقم الهاتف أو نص الرسالة...") },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                placeholder = {
+                    Text(
+                        text = "ابحث بالاسم أو رقم الهاتف أو نص الرسالة...",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                },
                 trailingIcon = {
                     if (state.searchQuery.isNotEmpty()) {
                         IconButton(onClick = { onSearchChanged("") }) {
-                            Icon(Icons.Default.Clear, contentDescription = "مسح البحث")
+                            Icon(
+                                imageVector = Icons.Default.Clear,
+                                contentDescription = "مسح البحث",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(14.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedContainerColor = MaterialTheme.colorScheme.surface,
                     unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
+                    focusedBorderColor = GatewayPurple,
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.85f),
+                    focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                    unfocusedTextColor = MaterialTheme.colorScheme.onSurface
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("logs_search_input")
             )
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            // Segmented-style filter bar matching mockup #4 (solid purple active pill)
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.85f)),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                LogFilter.entries.forEach { filter ->
-                    FilterChip(
-                        selected = state.selectedFilter == filter,
-                        onClick = { onFilterSelected(filter) },
-                        label = { Text(filter.labelArabic) },
-                        shape = RoundedCornerShape(12.dp),
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                        ),
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("filter_chip_${filter.name.lowercase()}")
-                    )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    LogFilter.entries.forEach { filter ->
+                        val isSelected = state.selectedFilter == filter
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { onFilterSelected(filter) },
+                            label = {
+                                Text(
+                                    text = filter.labelArabic,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                )
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = Color.Transparent,
+                                labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                selectedContainerColor = GatewayPurple,
+                                selectedLabelColor = Color.White
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = isSelected,
+                                borderColor = Color.Transparent,
+                                selectedBorderColor = Color.Transparent
+                            ),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("filter_chip_${filter.name.lowercase()}")
+                        )
+                    }
                 }
             }
         }
@@ -174,7 +259,7 @@ fun LogsScreen(
                     .widthIn(max = 680.dp),
                 color = MaterialTheme.colorScheme.surface,
                 shape = RoundedCornerShape(22.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.85f))
             ) {
                 Column(
                     modifier = Modifier.padding(32.dp),
@@ -182,15 +267,15 @@ fun LogsScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(18.dp),
+                        color = GatewayPurple.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.size(56.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = Icons.Default.History,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
+                                tint = GatewayPurple,
                                 modifier = Modifier.size(28.dp)
                             )
                         }
@@ -198,7 +283,8 @@ fun LogsScreen(
                     Text(
                         text = "لا توجد رسائل مطابقة",
                         style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
                         text = "جرّب تغيير فلتر الحالة أو كلمات البحث.",
@@ -212,8 +298,8 @@ fun LogsScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .widthIn(max = 680.dp),
-                contentPadding = PaddingValues(vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                contentPadding = PaddingValues(top = 12.dp, bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 items(state.filteredMessages, key = { it.id }) { msg ->
                     OtpMessageCard(
@@ -223,6 +309,44 @@ fun LogsScreen(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun LogMiniCountPill(
+    label: String,
+    count: Int,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.75f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+            Text(
+                text = count.toString(),
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold
+                ),
+                color = accent
+            )
         }
     }
 }

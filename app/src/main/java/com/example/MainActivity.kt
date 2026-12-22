@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -94,8 +95,12 @@ import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SubscribersScreen
-import com.example.ui.theme.AmberWarning
-import com.example.ui.theme.EmeraldVibrant
+import androidx.compose.ui.graphics.luminance
+import com.example.ui.theme.GatewayAmber
+import com.example.ui.theme.GatewayPurpleBright
+import com.example.ui.theme.GatewayTeal
+import com.example.ui.theme.GatewayTealContainerDark
+import com.example.ui.theme.NavyNavBar
 import com.example.ui.theme.OtpGatewayTheme
 
 enum class AppTab(
@@ -114,7 +119,10 @@ enum class AppTab(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         setContent {
             OtpGatewayTheme {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -201,9 +209,10 @@ fun OtpGatewayRootScreen(
             containerColor = MaterialTheme.colorScheme.background,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             topBar = {
+                val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
                 val (pillLabel, pillColor) = when {
-                    state.isServiceRunning -> "نشط" to EmeraldVibrant
-                    state.config.gatewayEnabled -> "معلّق" to AmberWarning
+                    state.isServiceRunning -> "متصل" to GatewayTeal
+                    state.config.gatewayEnabled -> "معلّق" to GatewayAmber
                     else -> "متوقف" to MaterialTheme.colorScheme.onSurfaceVariant
                 }
                 Column {
@@ -214,29 +223,32 @@ fun OtpGatewayRootScreen(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Surface(
-                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    color = if (isDark) GatewayTealContainerDark else MaterialTheme.colorScheme.secondaryContainer,
                                     shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, GatewayTeal.copy(alpha = 0.35f)),
                                     modifier = Modifier.size(38.dp)
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(
                                             imageVector = Icons.Default.VerifiedUser,
                                             contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
+                                            tint = GatewayTeal,
                                             modifier = Modifier.size(21.dp)
                                         )
                                     }
                                 }
                                 Column {
+                                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                        Text(
+                                            text = "Smart SMS Gateway",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     Text(
-                                        text = "بوابة التحقق الذكية",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "إرسال OTP • حماية ضد التكرار",
+                                        text = "بوابة التحقق الذكية • حماية OTP",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
@@ -248,9 +260,9 @@ fun OtpGatewayRootScreen(
                         actions = {
                             Surface(
                                 modifier = Modifier.padding(end = 12.dp),
-                                color = pillColor.copy(alpha = 0.13f),
+                                color = pillColor.copy(alpha = 0.14f),
                                 shape = RoundedCornerShape(50),
-                                border = BorderStroke(1.dp, pillColor.copy(alpha = 0.35f))
+                                border = BorderStroke(1.dp, pillColor.copy(alpha = 0.4f))
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -273,25 +285,28 @@ fun OtpGatewayRootScreen(
                             }
                         },
                         colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.surface,
-                            titleContentColor = MaterialTheme.colorScheme.onSurface
+                            containerColor = MaterialTheme.colorScheme.background,
+                            titleContentColor = MaterialTheme.colorScheme.onBackground
                         )
                     )
                     HorizontalDivider(
                         thickness = 1.dp,
-                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
                     )
                 }
             },
             bottomBar = {
                 if (!useNavigationRail) {
+                    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+                    val navContainer = if (isDark) NavyNavBar else MaterialTheme.colorScheme.surface
+                    val activeTint = if (isDark) GatewayPurpleBright else MaterialTheme.colorScheme.primary
                     Column {
                         HorizontalDivider(
                             thickness = 1.dp,
-                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
                         )
                         NavigationBar(
-                            containerColor = MaterialTheme.colorScheme.surface,
+                            containerColor = navContainer,
                             tonalElevation = 0.dp
                         ) {
                             AppTab.entries.forEach { tab ->
@@ -301,8 +316,8 @@ fun OtpGatewayRootScreen(
                                     onClick = { currentTab = tab },
                                     modifier = Modifier.testTag(tab.tag),
                                     colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = MaterialTheme.colorScheme.primary,
-                                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                                        selectedIconColor = activeTint,
+                                        selectedTextColor = activeTint,
                                         indicatorColor = MaterialTheme.colorScheme.primaryContainer,
                                         unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                         unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
@@ -354,8 +369,11 @@ fun OtpGatewayRootScreen(
                     .padding(innerPadding)
             ) {
                 if (useNavigationRail) {
+                    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+                    val navContainer = if (isDark) NavyNavBar else MaterialTheme.colorScheme.surface
+                    val activeTint = if (isDark) GatewayPurpleBright else MaterialTheme.colorScheme.primary
                     NavigationRail(
-                        containerColor = MaterialTheme.colorScheme.surface
+                        containerColor = navContainer
                     ) {
                         AppTab.entries.forEach { tab ->
                             val selected = currentTab == tab
@@ -364,8 +382,8 @@ fun OtpGatewayRootScreen(
                                 onClick = { currentTab = tab },
                                 modifier = Modifier.testTag(tab.tag),
                                 colors = NavigationRailItemDefaults.colors(
-                                    selectedIconColor = MaterialTheme.colorScheme.primary,
-                                    selectedTextColor = MaterialTheme.colorScheme.primary,
+                                    selectedIconColor = activeTint,
+                                    selectedTextColor = activeTint,
                                     indicatorColor = MaterialTheme.colorScheme.primaryContainer,
                                     unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                     unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant

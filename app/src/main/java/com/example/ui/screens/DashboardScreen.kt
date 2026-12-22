@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -18,9 +19,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -32,16 +35,19 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.ui.GatewayUiState
 import com.example.ui.components.GatewayHeroBanner
 import com.example.ui.components.OtpMessageCard
 import com.example.ui.components.PermissionsReadinessCard
+import com.example.ui.components.SimStatusCard
 import com.example.ui.components.StatsBentoRow
-import androidx.compose.foundation.layout.Box
-import androidx.compose.ui.text.font.FontWeight
-import com.example.ui.theme.AmberWarning
+import com.example.ui.theme.GatewayAmber
+import com.example.ui.theme.GatewayPurple
+import com.example.ui.theme.GatewayTeal
 
 @Composable
 fun DashboardScreen(
@@ -59,9 +65,9 @@ fun DashboardScreen(
     onDeleteMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val activeSimLabel = state.sims
+    val activeSim = state.sims
         .firstOrNull { it.subscriptionId == state.config.selectedSubscriptionId }
-        ?.formattedTitle
+    val activeSimLabel = activeSim?.formattedTitle
         ?: if (state.config.selectedSubscriptionId == -1) "الشريحة الافتراضية" else "شريحة #${state.config.selectedSubscriptionId}"
 
     val recentMessages = state.messages.take(5)
@@ -70,15 +76,16 @@ fun DashboardScreen(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 680.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                // 1. حالة البوابة (matches reference card #1)
                 GatewayHeroBanner(
                     isRunning = state.isServiceRunning,
                     isEnabled = state.config.gatewayEnabled,
@@ -94,25 +101,38 @@ fun DashboardScreen(
                     lastOtpChannel = state.config.lastOtpChannel
                 )
 
+                // 2. حالة الشريحة (matches reference card #2 — strictly real data, no fake balance)
+                SimStatusCard(
+                    simLabel = activeSimLabel,
+                    simNumber = activeSim?.number?.takeIf { it.isNotBlank() },
+                    carrierName = activeSim?.carrierName?.takeIf { it.isNotBlank() },
+                    readiness = state.readiness,
+                    hasPhoneStatePermission = state.permissions.hasReadPhoneState
+                )
+
+                // 3. إحصائيات الرسائل (matches reference 4-tile card #3)
+                StatsBentoRow(counts = state.counts)
+
+                // Conditional readiness / offline warning
                 val readinessIssue = state.readiness.offlineReasonArabic
                     ?: state.readiness.smsUnavailableReasonArabic
                 if (readinessIssue != null && state.permissions.hasSendSms) {
                     Surface(
-                        color = AmberWarning.copy(alpha = 0.12f),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.35f))
+                        color = GatewayAmber.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, GatewayAmber.copy(alpha = 0.4f))
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.WifiOff,
                                 contentDescription = null,
-                                tint = AmberWarning,
+                                tint = GatewayAmber,
                                 modifier = Modifier.size(20.dp)
                             )
                             Text(
@@ -124,6 +144,7 @@ fun DashboardScreen(
                     }
                 }
 
+                // Conditional permissions & battery readiness card
                 PermissionsReadinessCard(
                     permissions = state.permissions,
                     onRequestSendSms = onRequestSendSms,
@@ -132,40 +153,46 @@ fun DashboardScreen(
                     onRequestBatteryExemption = onRequestBatteryExemption
                 )
 
+                // Conditional Supabase setup prompt
                 if (state.config.supabaseUrl.isBlank() || !state.hasStoredApiKey) {
                     Card(
                         colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            containerColor = MaterialTheme.colorScheme.surface
                         ),
-                        shape = RoundedCornerShape(18.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f))
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(1.dp, GatewayPurple.copy(alpha = 0.5f))
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(14.dp),
+                                .padding(16.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
                                 Text(
                                     text = "إعداد الاتصال بقاعدة البيانات",
                                     style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
                                     text = "أدخل رابط Supabase ومفتاح API لبدء استقبال رموز التحقق.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
                             OutlinedButton(
                                 onClick = onOpenSettings,
                                 modifier = Modifier
                                     .height(48.dp)
                                     .testTag("go_to_settings_button"),
-                                shape = RoundedCornerShape(12.dp)
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, GatewayPurple.copy(alpha = 0.7f))
                             ) {
                                 Text("الإعدادات")
                             }
@@ -173,18 +200,16 @@ fun DashboardScreen(
                     }
                 }
 
-                StatsBentoRow(counts = state.counts)
-
-                // Quick Real SMS Test Bar
+                // Quick Real SMS Test Card
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
-                    shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.85f))
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -194,15 +219,15 @@ fun DashboardScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Surface(
-                                color = MaterialTheme.colorScheme.primaryContainer,
+                                color = GatewayPurple.copy(alpha = 0.16f),
                                 shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.size(40.dp)
+                                modifier = Modifier.size(42.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
-                                        imageVector = Icons.Default.Send,
+                                        imageVector = Icons.AutoMirrored.Filled.Send,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
+                                        tint = GatewayPurple,
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
@@ -211,7 +236,8 @@ fun DashboardScreen(
                                 Text(
                                     text = "التحقق من الشريحة",
                                     style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
                                     text = "أرسل رمزاً تجريبياً حقيقياً للتأكد من جاهزية الإرسال",
@@ -221,20 +247,27 @@ fun DashboardScreen(
                             }
                         }
                         Spacer(modifier = Modifier.width(8.dp))
-                        OutlinedButton(
+                        Button(
                             onClick = onOpenTestSmsDialog,
                             modifier = Modifier
                                 .height(48.dp)
                                 .testTag("open_test_sms_button"),
-                            shape = RoundedCornerShape(12.dp)
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = GatewayPurple,
+                                contentColor = Color.White
+                            )
                         ) {
                             Text("اختبار إرسال")
                         }
                     }
                 }
 
+                // Recent Activity Header
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -243,23 +276,24 @@ fun DashboardScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.size(26.dp)
+                            color = GatewayTeal.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(9.dp),
+                            modifier = Modifier.size(28.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.Default.Sms,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(15.dp)
+                                    tint = GatewayTeal,
+                                    modifier = Modifier.size(16.dp)
                                 )
                             }
                         }
                         Text(
                             text = "أحدث عمليات الإرسال",
                             style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                     }
                     if (state.messages.isNotEmpty()) {
@@ -288,23 +322,23 @@ fun DashboardScreen(
                         .widthIn(max = 680.dp),
                     color = MaterialTheme.colorScheme.surface,
                     shape = RoundedCornerShape(22.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.85f))
                 ) {
                     Column(
-                        modifier = Modifier.padding(30.dp),
+                        modifier = Modifier.padding(28.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            shape = RoundedCornerShape(18.dp),
+                            color = GatewayTeal.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(16.dp),
                             modifier = Modifier.size(56.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.Default.Sms,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
+                                    tint = GatewayTeal,
                                     modifier = Modifier.size(28.dp)
                                 )
                             }
@@ -312,7 +346,8 @@ fun DashboardScreen(
                         Text(
                             text = "لا توجد رسائل في السجل حتى الآن",
                             style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
                             text = "بمجرد تشغيل البوابة أو إرسال رسالة تجريبية ستظهر هنا حالة كل رمز تحقق فورياً.",

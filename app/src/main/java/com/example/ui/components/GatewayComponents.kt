@@ -26,6 +26,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.material.icons.filled.SimCard
 import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material.icons.filled.Stop
@@ -46,6 +48,7 @@ import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -84,6 +87,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -102,7 +106,14 @@ import com.example.ui.theme.CobaltDeep
 import com.example.ui.theme.CobaltPrimary
 import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.EmeraldVibrant
+import com.example.ui.theme.GatewayAmber
+import com.example.ui.theme.GatewayBlue
+import com.example.ui.theme.GatewayCoral
+import com.example.ui.theme.GatewayPurple
+import com.example.ui.theme.GatewayTeal
+import com.example.ui.theme.GatewayTealLight
 import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.NavySlateMuted
 import com.example.ui.theme.ObsidianInk
 import com.example.ui.theme.SignalEmerald
 import com.example.util.DeviceReadinessState
@@ -132,297 +143,390 @@ fun GatewayHeroBanner(
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "pulse")
     val pulseAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.35f,
+        initialValue = 0.55f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(1100),
+            animation = tween(1300),
             repeatMode = RepeatMode.Reverse
         ),
         label = "pulse_alpha"
     )
 
-    val bannerBrush = Brush.linearGradient(
-        colors = if (isRunning) {
-            listOf(ObsidianInk, CobaltDeep, CobaltPrimary)
-        } else {
-            listOf(Color(0xFF0F172A), Color(0xFF1E293B), Color(0xFF334155))
-        }
-    )
+    val (statusTitle, statusSubtitle, statusColor) = when {
+        !readiness.isOnline -> Triple(
+            "غير متصل",
+            "لا يوجد اتصال بالإنترنت حالياً",
+            GatewayAmber
+        )
+        !isConfigured -> Triple(
+            "بانتظار الإعداد",
+            "أكمل ربط Supabase لبدء الاستقبال",
+            GatewayAmber
+        )
+        !readiness.canDispatchSms -> Triple(
+            "غير جاهز",
+            readiness.smsUnavailableReasonArabic ?: "الشريحة غير جاهزة للإرسال",
+            GatewayAmber
+        )
+        !lastSyncError.isNullOrBlank() -> Triple(
+            "خطأ اتصال",
+            lastSyncError,
+            GatewayCoral
+        )
+        isRunning && !lastSyncWarning.isNullOrBlank() -> Triple(
+            "متصل مع تنبيه",
+            lastSyncWarning,
+            GatewayAmber
+        )
+        isRunning -> Triple(
+            "متصل",
+            "البوابة تعمل بشكل طبيعي وتستقبل الطلبات",
+            GatewayTeal
+        )
+        isEnabled -> Triple(
+            "بانتظار الخدمة",
+            "البوابة مفعّلة وجاهزة للتشغيل",
+            GatewayAmber
+        )
+        else -> Triple(
+            "متوقف",
+            "البوابة متوقفة حالياً — اضغط للتشغيل",
+            MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+
+    val channelLabel = when (lastOtpChannel) {
+        "otp-sms-gateway" -> "otp-sms-gateway"
+        "get-subscribers" -> "get-subscribers"
+        "rest_anon" -> "anon REST"
+        else -> null
+    }
 
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(26.dp),
-        shadowElevation = 8.dp
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(22.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.85f))
     ) {
-        Box(
+        Column(
             modifier = Modifier
-                .background(bannerBrush)
-                .drawBehind {
-                    // Subtle architectural diagonal grid & concentric signal rings
-                    val step = 34.dp.toPx()
-                    var x = 0f
-                    while (x < size.width) {
-                        drawLine(
-                            color = Color.White.copy(alpha = 0.035f),
-                            start = Offset(x, 0f),
-                            end = Offset(x, size.height),
-                            strokeWidth = 1.dp.toPx()
-                        )
-                        x += step
-                    }
-                    drawCircle(
-                        color = (if (isRunning) EmeraldVibrant else Color(0xFF60A5FA)).copy(alpha = 0.14f),
-                        radius = size.minDimension * 0.55f,
-                        center = Offset(size.width * 0.08f, size.height * 0.16f),
-                        style = Stroke(width = 2.dp.toPx())
+                .fillMaxWidth()
+                .padding(18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(
+                text = "حالة البوابة",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                // Shield Emblem matching reference card #1
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.size(72.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(68.dp)
+                            .clip(CircleShape)
+                            .background(
+                                statusColor.copy(
+                                    alpha = if (isRunning) 0.14f * pulseAlpha else 0.12f
+                                )
+                            )
                     )
-                    drawCircle(
-                        color = Color.White.copy(alpha = 0.05f),
-                        radius = size.minDimension * 0.92f,
-                        center = Offset(size.width * 0.08f, size.height * 0.16f),
-                        style = Stroke(width = 1.2.dp.toPx())
+                    Icon(
+                        imageVector = if (isRunning) Icons.Default.VerifiedUser else Icons.Default.Shield,
+                        contentDescription = statusTitle,
+                        tint = statusColor,
+                        modifier = Modifier.size(46.dp)
                     )
                 }
-                .padding(20.dp)
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(30.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (isRunning) EmeraldVibrant.copy(alpha = 0.22f * pulseAlpha)
-                                        else Color.White.copy(alpha = 0.10f)
-                                    )
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .size(12.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (isRunning) EmeraldVibrant.copy(alpha = pulseAlpha)
-                                        else Color(0xFF94A3B8)
-                                    )
-                            )
+                    Text(
+                        text = statusTitle,
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = statusColor
+                    )
+                    Text(
+                        text = statusSubtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (!lastSyncError.isNullOrBlank()) {
+                            GatewayCoral
+                        } else if (isRunning && lastSyncWarning.isNullOrBlank() && readiness.isOnline && readiness.canDispatchSms && isConfigured) {
+                            GatewayTealLight
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (lastSyncAt > 0L) {
+                        val timeStr = remember(lastSyncAt) {
+                            SimpleDateFormat("hh:mm:ss a", Locale.getDefault()).format(Date(lastSyncAt))
                         }
                         Text(
-                            text = when {
-                                isRunning -> "البوابة نشطة وتستقبل الطلبات"
-                                isEnabled -> "البوابة مفعّلة (بانتظار الخدمة)"
-                                else -> "البوابة متوقفة حالياً"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            text = "آخر تحديث: $timeStr",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Text(
+                            text = "آخر تحديث: لم تتم المزامنة بعد",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                }
+            }
 
-                    Surface(
-                        color = Color.White.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(50)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.SimCard,
-                                contentDescription = "الشريحة النشطة",
-                                tint = Color.White,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = simLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-
-                // Compact connection state chip row
-                val (connLabel, connDotColor) = when {
-                    !readiness.isOnline -> "غير متصل بالإنترنت" to AmberWarning
-                    !isConfigured -> "بانتظار إعداد Supabase" to Color(0xFFCBD5E1)
-                    !readiness.canDispatchSms -> "الهاتف غير جاهز للإرسال" to AmberWarning
-                    !lastSyncError.isNullOrBlank() -> "خطأ في الاتصال بالخادم" to Color(0xFFFCA5A5)
-                    !lastSyncWarning.isNullOrBlank() -> "تحذير في قناة استقبال OTP" to AmberWarning
-                    else -> "متصل وجاهز للإرسال" to EmeraldVibrant
-                }
-                val channelLabel = when (lastOtpChannel) {
-                    "otp-sms-gateway" -> "القناة: otp-sms-gateway"
-                    "get-subscribers" -> "القناة: get-subscribers"
-                    "rest_anon" -> "القناة: anon REST"
-                    else -> null
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+            // Compact real metadata chips (active channel + anti-duplication shield)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
                 ) {
-                    Surface(
-                        color = Color.Black.copy(alpha = 0.2f),
-                        shape = RoundedCornerShape(50)
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(connDotColor)
-                            )
-                            Text(
-                                text = connLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White
-                            )
-                        }
-                    }
-                    if (channelLabel != null) {
-                        Surface(
-                            color = Color.White.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(50)
-                        ) {
-                            Text(
-                                text = channelLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White.copy(alpha = 0.92f),
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    Surface(
-                        color = EmeraldVibrant.copy(alpha = 0.18f),
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(1.dp, EmeraldVibrant.copy(alpha = 0.45f))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Shield,
-                                contentDescription = null,
-                                tint = Color(0xFFA7F3D0),
-                                modifier = Modifier.size(12.dp)
-                            )
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = null,
+                            tint = GatewayTeal,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                             Text(
                                 text = "attempt_id",
                                 style = MaterialTheme.typography.labelSmall.copy(
                                     fontFamily = JetBrainsMonoFamily,
                                     fontSize = 10.sp
                                 ),
-                                color = Color(0xFFD1FAE5)
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
                 }
-
-                if (lastSyncAt > 0L) {
-                    val timeStr = remember(lastSyncAt) {
-                        SimpleDateFormat("hh:mm:ss a", Locale("ar")).format(Date(lastSyncAt))
-                    }
-                    Text(
-                        text = when {
-                            !lastSyncError.isNullOrBlank() -> "آخر محاولة ($timeStr): $lastSyncError"
-                            !lastSyncWarning.isNullOrBlank() -> "آخر مزامنة ($timeStr) — $lastSyncWarning"
-                            else -> "آخر مزامنة ناجحة مع Supabase: $timeStr"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = when {
-                            !lastSyncError.isNullOrBlank() -> Color(0xFFFCA5A5)
-                            !lastSyncWarning.isNullOrBlank() -> Color(0xFFFDE68A)
-                            else -> Color.White.copy(alpha = 0.85f)
+                if (channelLabel != null) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+                    ) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = channelLabel,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 10.sp
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                    )
-                } else {
-                    Text(
-                        text = "جاهز للربط التلقائي مع قاعدة بيانات حساب العامل الذكي",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.82f)
-                    )
+                    }
                 }
+            }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+            // Primary action buttons (Purple when stopped to match mockup, Coral when running)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = onToggleGateway,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("toggle_gateway_button"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isRunning) GatewayCoral else GatewayPurple,
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(14.dp)
                 ) {
-                    Button(
-                        onClick = onToggleGateway,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("toggle_gateway_button"),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isRunning) CrimsonError else EmeraldVibrant,
-                            contentColor = Color.White
-                        ),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isRunning) Icons.Default.Stop else Icons.Default.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp)
+                    Icon(
+                        imageVector = if (isRunning) Icons.Default.Stop else Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isRunning) "إيقاف البوابة" else "تشغيل البوابة",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onSyncNow,
+                    enabled = !isSyncing,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("sync_now_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurface
+                    )
+                ) {
+                    if (isSyncing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                            strokeWidth = 2.dp
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isRunning) "إيقاف البوابة" else "تشغيل البوابة",
-                            style = MaterialTheme.typography.labelLarge
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Sync,
+                            contentDescription = "مزامنة الآن",
+                            modifier = Modifier.size(19.dp)
                         )
                     }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("مزامنة", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+    }
+}
 
-                    FilledTonalButton(
-                        onClick = onSyncNow,
-                        enabled = !isSyncing,
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("sync_now_button"),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = Color.White.copy(alpha = 0.18f),
-                            contentColor = Color.White
-                        ),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        if (isSyncing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                color = Color.White,
-                                strokeWidth = 2.dp
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.Sync,
-                                contentDescription = "مزامنة الآن",
-                                modifier = Modifier.size(20.dp)
+@Composable
+fun SimStatusCard(
+    simLabel: String,
+    simNumber: String?,
+    carrierName: String?,
+    readiness: DeviceReadinessState,
+    hasPhoneStatePermission: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val isReady = readiness.canDispatchSms
+    val statusText = when {
+        readiness.isAirplaneModeOn -> "وضع الطيران مفعّل"
+        !readiness.hasSendSmsPermission -> "بانتظار صلاحية SEND_SMS"
+        !readiness.isSmsCapable -> "الجهاز لا يدعم SMS"
+        !readiness.hasActiveSim -> "لا توجد شريحة نشطة"
+        else -> "متصل بالشبكة"
+    }
+    val statusColor = if (isReady) GatewayTeal else GatewayAmber
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(22.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.85f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "حالة الشريحة",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // Blue/teal shield SIM badge matching mockup #1
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(54.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(GatewayBlue.copy(alpha = 0.14f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.SimCard,
+                        contentDescription = "الشريحة النشطة",
+                        tint = GatewayBlue,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = simLabel,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = statusColor
+                    )
+                    if (!carrierName.isNullOrBlank() && !simLabel.contains(carrierName)) {
+                        Text(
+                            text = carrierName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else if (!hasPhoneStatePermission) {
+                        Text(
+                            text = "امنح صلاحية الهاتف لعرض تفاصيل الشريحة",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isReady) Icons.Default.SignalCellularAlt else Icons.Default.WifiOff,
+                        contentDescription = statusText,
+                        tint = statusColor,
+                        modifier = Modifier.size(28.dp)
+                    )
+                    if (!simNumber.isNullOrBlank()) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = simNumber,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 11.sp
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("مزامنة", style = MaterialTheme.typography.labelLarge)
                     }
                 }
             }
@@ -440,52 +544,66 @@ fun StatsBentoRow(
         counts.sentCount.toFloat() / (counts.sentCount + counts.failedCount).toFloat()
     } else 1f
 
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(22.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.85f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            StatCard(
-                title = "المرسلة",
-                value = counts.sentCount,
-                icon = Icons.Default.CheckCircle,
-                accentColor = SignalEmerald,
-                containerColor = MaterialTheme.colorScheme.surface,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("stat_sent_card")
+            Text(
+                text = "إحصائيات الرسائل",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
             )
-            StatCard(
-                title = "المعلقة",
-                value = counts.pendingCount,
-                icon = Icons.Default.Schedule,
-                accentColor = AmberWarning,
-                containerColor = MaterialTheme.colorScheme.surface,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("stat_pending_card")
-            )
-            StatCard(
-                title = "الفاشلة",
-                value = counts.failedCount,
-                icon = Icons.Default.ErrorOutline,
-                accentColor = CrimsonError,
-                containerColor = MaterialTheme.colorScheme.surface,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("stat_failed_card")
-            )
-        }
 
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(18.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)),
-            modifier = Modifier.fillMaxWidth()
-        ) {
+            // 4 inner stat tiles matching reference mockup card #1
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatCard(
+                    title = "الإجمالي",
+                    value = total,
+                    accentColor = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                StatCard(
+                    title = "المرسلة",
+                    value = counts.sentCount,
+                    accentColor = GatewayTeal,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("stat_sent_card")
+                )
+                StatCard(
+                    title = "المعلقة",
+                    value = counts.pendingCount,
+                    accentColor = GatewayAmber,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("stat_pending_card")
+                )
+                StatCard(
+                    title = "الفاشلة",
+                    value = counts.failedCount,
+                    accentColor = GatewayCoral,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("stat_failed_card")
+                )
+            }
+
             Column(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -499,23 +617,23 @@ fun StatsBentoRow(
                         Icon(
                             imageVector = Icons.Default.VerifiedUser,
                             contentDescription = null,
-                            tint = SignalEmerald,
-                            modifier = Modifier.size(16.dp)
+                            tint = GatewayTeal,
+                            modifier = Modifier.size(15.dp)
                         )
                         Text(
                             text = if (total > 0) "نسبة نجاح الإرسال • حماية التكرار مفعّلة" else "حماية منع تكرار OTP مفعّلة (120 ثانية)",
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     if (total > 0) {
                         Text(
                             text = "${(successRate * 100).toInt()}%",
-                            style = MaterialTheme.typography.labelLarge.copy(
+                            style = MaterialTheme.typography.labelMedium.copy(
                                 fontFamily = JetBrainsMonoFamily,
                                 fontWeight = FontWeight.Bold
                             ),
-                            color = MaterialTheme.colorScheme.primary
+                            color = GatewayTeal
                         )
                     }
                 }
@@ -524,9 +642,9 @@ fun StatsBentoRow(
                         progress = { successRate },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(8.dp)
-                            .clip(RoundedCornerShape(4.dp)),
-                        color = SignalEmerald,
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = GatewayTeal,
                         trackColor = MaterialTheme.colorScheme.surfaceVariant
                     )
                 }
@@ -539,56 +657,38 @@ fun StatsBentoRow(
 private fun StatCard(
     title: String,
     value: Int,
-    icon: ImageVector,
     accentColor: Color,
-    containerColor: Color,
     modifier: Modifier = Modifier
 ) {
     Surface(
         modifier = modifier,
-        color = containerColor,
-        shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.65f))
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(4.dp)
-                    .background(accentColor)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                textAlign = TextAlign.Center
             )
-            Column(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Surface(
-                    color = accentColor.copy(alpha = 0.13f),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = title,
-                            tint = accentColor,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                }
-                Text(
-                    text = value.toString(),
-                    style = MaterialTheme.typography.headlineMedium.copy(
-                        fontFamily = JetBrainsMonoFamily,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            Text(
+                text = value.toString(),
+                style = MaterialTheme.typography.titleLarge.copy(
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold
+                ),
+                color = accentColor,
+                maxLines = 1
+            )
         }
     }
 }
@@ -607,10 +707,10 @@ fun PermissionsReadinessCard(
     Card(
         modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f)
+            containerColor = MaterialTheme.colorScheme.surface
         ),
-        border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.4f)),
-        shape = RoundedCornerShape(18.dp)
+        border = BorderStroke(1.dp, GatewayAmber.copy(alpha = 0.5f)),
+        shape = RoundedCornerShape(20.dp)
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -732,15 +832,21 @@ fun OtpMessageCard(
     val statusPresentation = cardData.statusPresentation
     val statusLabel = statusPresentation.labelArabic
     val statusColor = when (statusPresentation.tone) {
-        SmsStatusTone.SUCCESS -> SignalEmerald
-        SmsStatusTone.ACTIVE -> CobaltPrimary
-        SmsStatusTone.WAITING -> AmberWarning
-        SmsStatusTone.ERROR -> CrimsonError
+        SmsStatusTone.SUCCESS -> GatewayTeal
+        SmsStatusTone.ACTIVE -> GatewayPurple
+        SmsStatusTone.WAITING -> GatewayAmber
+        SmsStatusTone.ERROR -> GatewayCoral
+    }
+    val statusIcon = when (statusPresentation.tone) {
+        SmsStatusTone.SUCCESS -> Icons.Default.Check
+        SmsStatusTone.ACTIVE -> Icons.Default.Sync
+        SmsStatusTone.WAITING -> Icons.Default.Schedule
+        SmsStatusTone.ERROR -> Icons.Default.Close
     }
 
     val animatedBadgeColor by animateColorAsState(targetValue = statusColor, label = "badge_color")
     val formattedDeliveredAt = remember(message.deliveredAt) {
-        message.deliveredAt?.let { SimpleDateFormat("yyyy/MM/dd hh:mm:ss a", Locale("ar")).format(Date(it)) }
+        message.deliveredAt?.let { SimpleDateFormat("yyyy/MM/dd hh:mm:ss a", Locale.getDefault()).format(Date(it)) }
     }
     val rawPhoneForDisplay = cardData.phoneDisplay
     val displayedPhone = remember(rawPhoneForDisplay, showPhone) {
@@ -756,95 +862,87 @@ fun OtpMessageCard(
         }
     }
     val categoryColor = when (cardData.categoryCode) {
-        "OTP" -> MaterialTheme.colorScheme.primary
-        "INVITATION" -> CobaltPrimary
-        "REFERRAL" -> SignalEmerald
-        "ADMIN_REWARD" -> EmeraldVibrant
-        "SUBSCRIPTION" -> AmberWarning
-        "SECURITY" -> CrimsonError
-        "ADMIN" -> CobaltPrimary
-        else -> SignalEmerald
+        "OTP" -> GatewayTeal
+        "INVITATION" -> GatewayBlue
+        "REFERRAL" -> GatewayTealLight
+        "ADMIN_REWARD" -> GatewayPurple
+        "SUBSCRIPTION" -> GatewayAmber
+        "SECURITY" -> GatewayCoral
+        "ADMIN" -> GatewayPurple
+        else -> GatewayTeal
     }
 
     Card(
         modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.85f))
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(IntrinsicSize.Min)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // 4dp vertical status accent stripe on leading edge
-            Box(
-                modifier = Modifier
-                    .width(4.dp)
-                    .fillMaxHeight()
-                    .background(animatedBadgeColor)
-            )
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+            // Header: 1. اسم المستلم, 2. رقم الهاتف, 3. نوع الرسالة, 7. حالة الإرسال (circular badge like mockup #4)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top
             ) {
-                // Header: 1. اسم المستلم, 2. رقم الهاتف, 3. نوع الرسالة, 7. حالة الإرسال
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.Top
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    Text(
+                        text = "المستلم: ${cardData.recipientName}",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Text(
-                            text = "المستلم: ${cardData.recipientName}",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = displayedPhone,
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        IconButton(
+                            onClick = { showPhone = !showPhone },
+                            modifier = Modifier.testTag("toggle_phone_visibility")
                         ) {
-                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                Text(
-                                    text = displayedPhone,
-                                    style = MaterialTheme.typography.titleMedium.copy(
-                                        fontFamily = JetBrainsMonoFamily,
-                                        fontWeight = FontWeight.Bold
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                            IconButton(
-                                onClick = { showPhone = !showPhone },
-                                modifier = Modifier.testTag("toggle_phone_visibility")
-                            ) {
-                                Icon(
-                                    imageVector = if (showPhone) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                    contentDescription = if (showPhone) "إخفاء رقم الهاتف" else "إظهار رقم الهاتف",
-                                    modifier = Modifier.size(18.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            Icon(
+                                imageVector = if (showPhone) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (showPhone) "إخفاء رقم الهاتف" else "إظهار رقم الهاتف",
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
+                }
 
-                    Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(8.dp))
 
-                    Column(
-                        horizontalAlignment = Alignment.End,
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Surface(
-                            color = categoryColor.copy(alpha = 0.12f),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, categoryColor.copy(alpha = 0.30f))
+                            color = categoryColor.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, categoryColor.copy(alpha = 0.35f))
                         ) {
                             Text(
                                 text = cardData.categoryLabel,
@@ -855,43 +953,55 @@ fun OtpMessageCard(
                             )
                         }
 
-                        Surface(
-                            color = animatedBadgeColor.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, animatedBadgeColor.copy(alpha = 0.35f))
+                        // Circular status badge matching mockup #4
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(animatedBadgeColor.copy(alpha = 0.18f))
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = statusLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = animatedBadgeColor,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
+                            Icon(
+                                imageVector = statusIcon,
+                                contentDescription = statusLabel,
+                                tint = animatedBadgeColor,
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
+                    }
 
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-                            shape = RoundedCornerShape(6.dp)
-                        ) {
-                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                Text(
-                                    text = statusPresentation.statusCode,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = JetBrainsMonoFamily,
-                                        fontSize = 10.sp
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                    Surface(
+                        color = animatedBadgeColor.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, animatedBadgeColor.copy(alpha = 0.35f))
+                    ) {
+                        Text(
+                            text = statusLabel,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = animatedBadgeColor,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = statusPresentation.statusCode,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 10.sp
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
+            }
 
                 // OTP masked code chip (when applicable)
                 if (isOtpMessage && message.otpCode.isNotBlank()) {
@@ -1083,11 +1193,11 @@ fun OtpMessageCard(
                     val isWaitingState = message.status == OtpStatus.PENDING ||
                         message.status == OtpStatus.RETRY_WAIT ||
                         message.isUncertainOutcome
-                    val bannerColor = if (isWaitingState) AmberWarning else CrimsonError
+                    val bannerColor = if (isWaitingState) GatewayAmber else GatewayCoral
                     val errorCategory = cardData.failureCategory
                     Surface(
-                        color = bannerColor.copy(alpha = 0.09f),
-                        border = BorderStroke(1.dp, bannerColor.copy(alpha = 0.28f)),
+                        color = bannerColor.copy(alpha = 0.11f),
+                        border = BorderStroke(1.dp, bannerColor.copy(alpha = 0.35f)),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -1109,7 +1219,6 @@ fun OtpMessageCard(
                         }
                     }
                 }
-            }
         }
     }
 
