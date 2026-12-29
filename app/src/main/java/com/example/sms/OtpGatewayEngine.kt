@@ -636,6 +636,7 @@ class OtpGatewayEngine(
                 OtpMessageEntity(
                     id = "remote-${req.remoteId}",
                     remoteId = req.remoteId,
+                    sourceQueue = SmsSourceQueue.OTP_REQUESTS.name,
                     phoneRaw = req.phoneRaw,
                     phoneNormalized = req.phoneRaw,
                     otpCode = if (isReward) "-" else "",
@@ -654,8 +655,13 @@ class OtpGatewayEngine(
         }
 
         // 2. Build message body according to type (Reward vs OTP)
+        val rawOriginalMessage = req.customMessage
+            ?.replace("\r\n", "\n")
+            ?.replace("\r", "\n")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
         val messageBody = if (isReward) {
-            val built = PhoneNumberNormalizer.buildRewardMessageBody(
+            val built = rawOriginalMessage ?: PhoneNumberNormalizer.buildRewardMessageBody(
                 recipientName = req.recipientName,
                 rewardType = req.rewardType,
                 rewardValue = req.rewardValue,
@@ -668,6 +674,7 @@ class OtpGatewayEngine(
                     OtpMessageEntity(
                         id = "remote-${req.remoteId}",
                         remoteId = req.remoteId,
+                        sourceQueue = SmsSourceQueue.OTP_REQUESTS.name,
                         phoneRaw = req.phoneRaw,
                         phoneNormalized = req.phoneRaw,
                         otpCode = "-",
@@ -691,6 +698,7 @@ class OtpGatewayEngine(
                     OtpMessageEntity(
                         id = "remote-${req.remoteId}",
                         remoteId = req.remoteId,
+                        sourceQueue = SmsSourceQueue.OTP_REQUESTS.name,
                         phoneRaw = req.phoneRaw,
                         phoneNormalized = req.phoneRaw,
                         otpCode = "",
@@ -706,11 +714,22 @@ class OtpGatewayEngine(
                 )
                 return null
             }
-            PhoneNumberNormalizer.buildMessageBody(
-                template = config.smsTemplate,
-                otpCode = req.otpCode,
-                customMessage = req.customMessage
-            )
+            // Send exact received text from public.otp_requests (rendered from public.message_templates) verbatim
+            // without rephrasing or adding app headers; only substitute literal {code} if upstream left a placeholder.
+            if (rawOriginalMessage != null) {
+                if (rawOriginalMessage.contains("{code}")) {
+                    rawOriginalMessage.replace("{code}", req.otpCode)
+                } else {
+                    rawOriginalMessage
+                }
+            } else {
+                // Backward-compatible fallback for legacy rows that arrive without a message body
+                PhoneNumberNormalizer.buildMessageBody(
+                    template = config.smsTemplate,
+                    otpCode = req.otpCode,
+                    customMessage = null
+                )
+            }
         }
 
         return when (val normalized = PhoneNumberNormalizer.normalize(req.phoneRaw)) {
@@ -719,6 +738,7 @@ class OtpGatewayEngine(
                     OtpMessageEntity(
                         id = "remote-${req.remoteId}",
                         remoteId = req.remoteId,
+                        sourceQueue = SmsSourceQueue.OTP_REQUESTS.name,
                         phoneRaw = req.phoneRaw,
                         phoneNormalized = req.phoneRaw,
                         otpCode = if (isReward) "-" else req.otpCode,
@@ -757,6 +777,7 @@ class OtpGatewayEngine(
                             OtpMessageEntity(
                                 id = localId,
                                 remoteId = req.remoteId,
+                                sourceQueue = SmsSourceQueue.OTP_REQUESTS.name,
                                 phoneRaw = req.phoneRaw,
                                 phoneNormalized = normalized.e164,
                                 otpCode = req.otpCode,
@@ -779,6 +800,7 @@ class OtpGatewayEngine(
                     OtpMessageEntity(
                         id = localId,
                         remoteId = req.remoteId,
+                        sourceQueue = SmsSourceQueue.OTP_REQUESTS.name,
                         phoneRaw = req.phoneRaw,
                         phoneNormalized = normalized.e164,
                         otpCode = if (isReward) "-" else req.otpCode,

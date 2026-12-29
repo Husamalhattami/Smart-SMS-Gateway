@@ -508,7 +508,17 @@ class SupabaseClient(
         val idVal = row["id"]?.let { normalizeId(it) } ?: return null
         val phoneVal = row[config.phoneColumn]?.toString()?.trim().orEmpty()
         val codeVal = row[config.codeColumn]?.toString()?.trim().orEmpty()
-        val msgVal = row[config.messageColumn]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        val messageColumnCandidates = buildList {
+            if (config.messageColumn.isNotBlank()) add(config.messageColumn)
+            addAll(listOf("message_body", "message", "body", "sms_body", "text"))
+        }.distinct()
+        val msgVal = messageColumnCandidates.firstNotNullOfOrNull { key ->
+            row[key]?.toString()
+                ?.replace("\r\n", "\n")
+                ?.replace("\r", "\n")
+                ?.takeIf { it.isNotBlank() }
+                ?.trim()
+        }
 
         val rawType = listOf("request_type", "message_type", "type")
             .firstNotNullOfOrNull { row[it]?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }

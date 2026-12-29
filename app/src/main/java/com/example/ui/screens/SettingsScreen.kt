@@ -496,15 +496,15 @@ fun SettingsScreen(
                     ) {
                         SettingsSectionHeader(
                             icon = Icons.Default.Shield,
-                            title = "قالب الرسالة وحماية منع التكرار",
-                            subtitle = "الأولوية لمنع إرسال رمز OTP مرتين عند الشك بالنتيجة",
+                            title = "النص الاحتياطي وحماية منع التكرار",
+                            subtitle = "المصدر المعتمد هو جدول public.message_templates وتُرسل الرسالة المستلمة كما هي دون تعديل",
                             tint = EmeraldVibrant
                         )
 
                         OutlinedTextField(
                             value = smsTemplate,
                             onValueChange = { smsTemplate = it },
-                            label = { Text("نص رسالة التحقق (استخدم {code} لمكان الرمز)") },
+                            label = { Text("نص احتياطي للرسائل التجريبية أو الطلبات دون نص فقط ({code})") },
                             minLines = 2,
                             modifier = Modifier.fillMaxWidth()
                         )
