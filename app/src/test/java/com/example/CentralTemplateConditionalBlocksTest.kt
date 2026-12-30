@@ -47,7 +47,7 @@ class CentralTemplateConditionalBlocksTest {
             id = "OTP_ACTIVATION",
             name = "رمز تفعيل الحساب",
             category = ReadyTemplateCategory.WELCOME,
-            body = "رمز التفعيل: {OTP_CODE}\n{{?EXPIRY_MINUTES}}صالح لمدة {EXPIRY_MINUTES} دقائق.\n{{/EXPIRY_MINUTES}}",
+            body = "رمز التفعيل: {OTP_CODE}{{?EXPIRY_MINUTES}} صالح لمدة {EXPIRY_MINUTES} دقائق.{{/EXPIRY_MINUTES}}",
             requiredVars = listOf("OTP_CODE"),
             optionalVars = listOf("EXPIRY_MINUTES"),
             channel = "SMS"
