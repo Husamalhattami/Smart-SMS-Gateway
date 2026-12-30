@@ -231,10 +231,14 @@ class OtpGatewayEngine(
                 }
 
                 // 3b. Pull independent reward SMS requests from public.reward_sms_requests
+                // Never claim reward rows into PROCESSING if SEND_SMS permission or SIM readiness is missing,
+                // so requests remain safely queued instead of getting stranded without sending.
                 if (config.rewardGatewayEnabled &&
                     config.supabaseUrl.isNotBlank() &&
                     apiKey.isNotBlank() &&
-                    rewardToken.isNotBlank()
+                    rewardToken.isNotBlank() &&
+                    smsDispatcher.hasSendSmsPermission() &&
+                    readiness.canDispatchSms
                 ) {
                     val rewardResult = rewardGatewayClient.fetchPendingRewards(
                         config = config,
@@ -328,6 +332,12 @@ class OtpGatewayEngine(
                         } else {
                             "فشل الاتصال بـ Supabase (بوابة المكافآت): $rawRewardErr"
                         }
+                        preferences.recordSyncResult(
+                            timestamp = now,
+                            error = fetchError,
+                            warning = fetchWarning,
+                            otpChannel = otpChannel
+                        )
                     }
                 }
             }
@@ -1710,7 +1720,8 @@ class OtpGatewayEngine(
                 sentAtIso = sentIso,
                 gatewayToken = gatewayToken,
                 attemptId = item.attemptId,
-                isUncertain = item.isUncertainOutcome
+                isUncertain = item.isUncertainOutcome,
+                gatewayId = deviceId.ifBlank { null }
             )
             if (result.isSuccess) {
                 dao.update(item.copy(syncedToSupabase = true))

@@ -1,6 +1,7 @@
 package com.example.service
 
 import android.app.Notification
+import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -95,9 +96,16 @@ class OtpGatewayService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        // Reschedule watchdog before yielding on Android 15+ dataSync FGS time limit
-        // so stale SENDING/processing requests are still recovered automatically.
+        // Android 15/16 enforces a 6-hour/24h quota on dataSync foreground services.
+        // Schedule watchdog AND post a visible user alert so the gateway never stops silently.
         runCatching { GatewayWatchdogJobService.schedule(applicationContext) }
+        runCatching {
+            postAlertNotification(
+                context = applicationContext,
+                title = "توقفت بوابة رموز التحقق مؤقتاً",
+                body = "انتهت حصة خدمة المزامنة في Android 15/16 (6 ساعات). اضغط لإعادة تشغيل البوابة واستكمال استقبال OTP."
+            )
+        }
         stopPollingAndService()
     }
 
@@ -111,6 +119,7 @@ class OtpGatewayService : Service() {
     }
 
     private fun ensureForeground() {
+        clearAlertNotification(applicationContext)
         val notification = buildNotification(MessageCounts(), isRunning = true)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
@@ -170,10 +179,12 @@ class OtpGatewayService : Service() {
                 }
 
                 runCycleWithWakeLock(app)
+                val latestConfig = app.preferences.configFlow.first()
                 val dao = app.database.otpMessageDao()
                 val counts = dao.getCountsSnapshot()
                 val nextRetryAt = dao.getNextRetryAt()
-                updateNotification(counts)
+                val statusHint = resolveOperationalStatusLine(app, latestConfig)
+                updateNotification(counts, statusHint)
 
                 val delayMs = computeNextPollDelayMs(
                     pendingCount = counts.pendingCount,
@@ -209,12 +220,32 @@ class OtpGatewayService : Service() {
         }
     }
 
-    private fun updateNotification(counts: MessageCounts) {
-        val nm = getSystemService(NotificationManager::class.java) ?: return
-        nm.notify(NOTIFICATION_ID, buildNotification(counts, isRunning = true))
+    private fun resolveOperationalStatusLine(
+        app: OtpGatewayApp,
+        config: com.example.data.local.GatewayConfig
+    ): String? {
+        val readiness = app.readinessChecker.check()
+        return when {
+            !app.smsDispatcher.hasSendSmsPermission() -> "تنبيه: صلاحية SEND_SMS غير ممنوحة"
+            !readiness.isOnline -> "لا يوجد اتصال بالإنترنت — بانتظار الشبكة"
+            !readiness.canDispatchSms -> readiness.smsUnavailableReasonArabic
+            config.useEdgeFunctionForSubscribers && !app.secretStorage.hasGatewayFunctionToken() ->
+                "تحذير: رمز SMS_GATEWAY_TOKEN غير محفوظ"
+            !config.lastSyncError.isNullOrBlank() -> "خطأ مزامنة: ${config.lastSyncError.take(80)}"
+            else -> null
+        }
     }
 
-    private fun buildNotification(counts: MessageCounts, isRunning: Boolean): Notification {
+    private fun updateNotification(counts: MessageCounts, statusHint: String? = null) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        nm.notify(NOTIFICATION_ID, buildNotification(counts, isRunning = true, statusHint = statusHint))
+    }
+
+    private fun buildNotification(
+        counts: MessageCounts,
+        isRunning: Boolean,
+        statusHint: String? = null
+    ): Notification {
         val channelId = getString(R.string.notification_channel_id)
         val openAppIntent = PendingIntent.getActivity(
             this,
@@ -240,21 +271,24 @@ class OtpGatewayService : Service() {
         )
 
         val title = if (isRunning) {
-            getString(R.string.notification_title_running)
+            if (statusHint != null) "بوابة رموز التحقق — تحتاج انتباهك"
+            else getString(R.string.notification_title_running)
         } else {
             getString(R.string.notification_title_paused)
         }
-        val body = getString(
+        val statsBody = getString(
             R.string.notification_content_stats,
             counts.sentCount,
             counts.pendingCount,
             counts.failedCount
         )
+        val body = if (statusHint != null) "$statusHint\n$statsBody" else statsBody
 
         return NotificationCompat.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_stat_sms_gateway)
             .setContentTitle(title)
-            .setContentText(body)
+            .setContentText(statusHint ?: statsBody)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setOngoing(true)
             .setSilent(true)
             .setContentIntent(openAppIntent)
@@ -272,10 +306,49 @@ class OtpGatewayService : Service() {
 
     companion object {
         const val NOTIFICATION_ID = 4102
+        const val ALERT_NOTIFICATION_ID = 4103
+        const val ALERT_CHANNEL_ID = "otp_gateway_alerts_channel"
         const val ACTION_START = "com.example.action.START_GATEWAY"
         const val ACTION_STOP = "com.example.action.STOP_GATEWAY"
         const val ACTION_SYNC_NOW = "com.example.action.SYNC_NOW"
         private const val CYCLE_WAKELOCK_TIMEOUT_MS = 25_000L
+
+        fun postAlertNotification(context: Context, title: String, body: String) {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    ALERT_CHANNEL_ID,
+                    "تنبيهات توقف بوابة OTP",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "تنبيهات واضحة عند توقف البوابة في الخلفية أو قيود Android 15/16"
+                }
+                nm.createNotificationChannel(channel)
+            }
+            val openAppIntent = PendingIntent.getActivity(
+                context,
+                103,
+                Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notification = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_sms_gateway)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(openAppIntent)
+                .build()
+            nm.notify(ALERT_NOTIFICATION_ID, notification)
+        }
+
+        fun clearAlertNotification(context: Context) {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            nm.cancel(ALERT_NOTIFICATION_ID)
+        }
 
         internal fun computeNextPollDelayMs(
             pendingCount: Int,

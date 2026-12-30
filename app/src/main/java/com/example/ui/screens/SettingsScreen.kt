@@ -100,7 +100,8 @@ fun SettingsScreen(
         pollIntervalSeconds: Int,
         maxRetries: Int,
         smsTemplate: String,
-        autoStartOnBoot: Boolean
+        autoStartOnBoot: Boolean,
+        gatewayToken: String
     ) -> Unit,
     onTestConnection: (
         supabaseUrl: String,
@@ -109,7 +110,8 @@ fun SettingsScreen(
         phoneColumn: String,
         codeColumn: String,
         messageColumn: String,
-        statusColumn: String
+        statusColumn: String,
+        gatewayToken: String
     ) -> Unit,
     onSaveSubscriberSettings: (
         profilesTableName: String,
@@ -332,6 +334,34 @@ fun SettingsScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
 
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            OutlinedTextField(
+                                value = gatewayToken,
+                                onValueChange = { gatewayToken = it },
+                                label = {
+                                    Text(
+                                        if (state.hasStoredGatewayToken && gatewayToken.isBlank())
+                                            "SMS_GATEWAY_TOKEN (محفوظ ومشفّر)"
+                                        else "SMS_GATEWAY_TOKEN (مطلوب لـ otp-sms-gateway)"
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },
+                                trailingIcon = {
+                                    IconButton(onClick = { showGatewayToken = !showGatewayToken }) {
+                                        Icon(
+                                            imageVector = if (showGatewayToken) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                            contentDescription = "إظهار أو إخفاء رمز البوابة"
+                                        )
+                                    }
+                                },
+                                visualTransformation = if (showGatewayToken) VisualTransformation.None else PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("otp_gateway_token_input")
+                            )
+                        }
+
                         val usingDedicatedOtpEdge = state.hasStoredGatewayToken && state.config.useEdgeFunctionForSubscribers
                         Surface(
                             color = (if (usingDedicatedOtpEdge) EmeraldVibrant else AmberWarning).copy(alpha = 0.1f),
@@ -358,7 +388,7 @@ fun SettingsScreen(
                                     text = if (usingDedicatedOtpEdge) {
                                         "قناة استقبال OTP: دالة «${state.config.otpFunctionName}» المحمية بـ SMS_GATEWAY_TOKEN (مع توافق تلقائي مع ${state.config.edgeFunctionName})."
                                     } else {
-                                        "تنبيه: لم يُحفظ SMS_GATEWAY_TOKEN بعد — سيعتمد التطبيق على anon REST وقد يحجب RLS الصفوف بصمت (HTTP 200 []). انشر دالة ${state.config.otpFunctionName} وأدخل الرمز في قسم ربط Supabase أدناه."
+                                        "تنبيه: لم يُحفظ SMS_GATEWAY_TOKEN بعد — أدخله في الحقل أعلاه واضغط «حفظ الإعدادات» ليستخدم التطبيق دالة ${state.config.otpFunctionName} الآمنة بدل anon REST (تفاديًا لخطأ 401 / 42501 أو حجب الصفوف)."
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurface
@@ -463,7 +493,8 @@ fun SettingsScreen(
                                     phoneColumn,
                                     codeColumn,
                                     messageColumn,
-                                    statusColumn
+                                    statusColumn,
+                                    gatewayToken
                                 )
                             },
                             enabled = !state.isTestingConnection,
@@ -617,7 +648,8 @@ fun SettingsScreen(
                                     pollSeconds,
                                     maxRetries,
                                     smsTemplate,
-                                    autoStartOnBoot
+                                    autoStartOnBoot,
+                                    gatewayToken
                                 )
                             },
                             modifier = Modifier

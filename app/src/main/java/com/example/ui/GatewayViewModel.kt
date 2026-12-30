@@ -332,7 +332,11 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                 preferences.setGatewayEnabled(true)
                 GatewayWatchdogJobService.schedule(app)
                 OtpGatewayService.start(app)
-                _snackbarEvents.emit("تم تشغيل بوابة إرسال رموز التحقق")
+                if (state.config.useEdgeFunctionForSubscribers && !secretStorage.hasGatewayFunctionToken()) {
+                    _snackbarEvents.emit("تنبيه: شُغِّلت البوابة لكن SMS_GATEWAY_TOKEN غير محفوظ — أدخله في الإعدادات لمنع خطأ 401 / 42501 عند قراءة otp_requests.")
+                } else {
+                    _snackbarEvents.emit("تم تشغيل بوابة إرسال رموز التحقق")
+                }
             } else {
                 preferences.setGatewayEnabled(false)
                 GatewayWatchdogJobService.cancel(app)
@@ -380,10 +384,16 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         pollIntervalSeconds: Int,
         maxRetries: Int,
         smsTemplate: String,
-        autoStartOnBoot: Boolean
+        autoStartOnBoot: Boolean,
+        gatewayTokenInput: String = ""
     ) {
         viewModelScope.launch {
             if (apiKey.isNotBlank() && SupabaseKeySecurity.isServiceRoleKey(apiKey)) {
+                _snackbarEvents.emit(SupabaseKeySecurity.SERVICE_ROLE_FORBIDDEN_MESSAGE)
+                return@launch
+            }
+            val cleanGatewayToken = gatewayTokenInput.trim()
+            if (cleanGatewayToken.isNotBlank() && SupabaseKeySecurity.isServiceRoleKey(cleanGatewayToken)) {
                 _snackbarEvents.emit(SupabaseKeySecurity.SERVICE_ROLE_FORBIDDEN_MESSAGE)
                 return@launch
             }
@@ -402,8 +412,17 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
             if (apiKey.isNotBlank()) {
                 secretStorage.saveSupabaseApiKey(apiKey)
             }
+            if (cleanGatewayToken.isNotBlank()) {
+                secretStorage.saveGatewayFunctionToken(cleanGatewayToken)
+            }
             _hasStoredApiKey.value = secretStorage.hasApiKey()
-            _snackbarEvents.emit("تم حفظ الإعدادات وتشفير مفتاح anon بنجاح")
+            _hasStoredGatewayToken.value = secretStorage.hasGatewayFunctionToken()
+            val savedTokenNote = if (_hasStoredGatewayToken.value) {
+                " ورمز SMS_GATEWAY_TOKEN"
+            } else {
+                " (تنبيه: لم يُحفظ SMS_GATEWAY_TOKEN بعد)"
+            }
+            _snackbarEvents.emit("تم حفظ الإعدادات وتشفير مفتاح anon$savedTokenNote بنجاح")
         }
     }
 
@@ -414,7 +433,8 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         phoneColumn: String,
         codeColumn: String,
         messageColumn: String,
-        statusColumn: String
+        statusColumn: String,
+        gatewayTokenInput: String = ""
     ) {
         viewModelScope.launch {
             _isTestingConnection.value = true
@@ -431,7 +451,9 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                 statusColumn = statusColumn.trim().ifBlank { "status" }
             )
 
-            val effectiveGatewayToken = secretStorage.getGatewayFunctionToken()
+            val effectiveGatewayToken = gatewayTokenInput.trim().ifBlank {
+                secretStorage.getGatewayFunctionToken()
+            }
             val result = supabaseClient.testConnection(
                 config = tempConfig,
                 apiKey = effectiveKey,

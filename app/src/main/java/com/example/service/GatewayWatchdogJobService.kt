@@ -27,6 +27,13 @@ class GatewayWatchdogJobService : JobService() {
                         app.engine.runCycle()
                         if (!OtpGatewayService.isRunning.value) {
                             runCatching { OtpGatewayService.start(applicationContext) }
+                                .onFailure {
+                                    OtpGatewayService.postAlertNotification(
+                                        context = applicationContext,
+                                        title = "بوابة رموز التحقق متوقفة في الخلفية",
+                                        body = "قيّد النظام إعادة تشغيل الخدمة تلقائياً (${it.javaClass.simpleName}). افتح التطبيق وأعد تشغيل البوابة."
+                                    )
+                                }
                         }
                     }
                 }

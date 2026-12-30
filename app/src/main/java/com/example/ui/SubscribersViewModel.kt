@@ -518,7 +518,8 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
         optOutColumn: String,
         renewalTemplate: String,
         edgeFunctionName: String = GatewayConfig.DEFAULT_EDGE_FUNCTION_NAME,
-        gatewayToken: String = ""
+        gatewayToken: String = "",
+        onSaved: () -> Unit = {}
     ) {
         viewModelScope.launch {
             val cleanToken = gatewayToken.trim()
@@ -544,7 +545,8 @@ class SubscribersViewModel(application: Application) : AndroidViewModel(applicat
                 edgeFunctionName = edgeFunctionName,
                 useEdgeFunctionForSubscribers = true
             )
-            _snackbarEvents.emit("تم حفظ إعدادات ربط المشتركين عبر Edge Function الآمنة")
+            onSaved()
+            _snackbarEvents.emit("تم حفظ إعدادات ربط المشتركين ورمز البوابة بنجاح")
             refreshSubscribers(silentIfUnconfigured = false)
         }
     }

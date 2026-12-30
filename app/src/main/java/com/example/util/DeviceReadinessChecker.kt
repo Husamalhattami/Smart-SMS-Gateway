@@ -83,7 +83,7 @@ class DeviceReadinessChecker(private val context: Context) : ReadinessProvider {
             .getOrDefault(TelephonyManager.SIM_STATE_UNKNOWN)
         val hasActiveSim = hasActiveSub ||
             simState == TelephonyManager.SIM_STATE_READY ||
-            simState == TelephonyManager.SIM_STATE_UNKNOWN
+            (simState == TelephonyManager.SIM_STATE_UNKNOWN && !hasPhoneState)
 
         val hasSendSms = ContextCompat.checkSelfPermission(
             context,

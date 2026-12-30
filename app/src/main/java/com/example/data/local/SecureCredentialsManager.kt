@@ -70,7 +70,7 @@ class AndroidKeystoreSecretStorage(context: Context) : SecretStorage {
 
     override fun getSupabaseApiKey(): String = getDecryptedValue(KEY_CIPHERTEXT, KEY_IV)
 
-    override fun hasApiKey(): Boolean = !prefs.getString(KEY_CIPHERTEXT, null).isNullOrEmpty()
+    override fun hasApiKey(): Boolean = getDecryptedValue(KEY_CIPHERTEXT, KEY_IV).isNotBlank()
 
     override fun clearApiKey() {
         prefs.edit().remove(KEY_CIPHERTEXT).remove(KEY_IV).apply()
@@ -84,7 +84,7 @@ class AndroidKeystoreSecretStorage(context: Context) : SecretStorage {
         getDecryptedValue(FN_TOKEN_CIPHERTEXT, FN_TOKEN_IV)
 
     override fun hasGatewayFunctionToken(): Boolean =
-        !prefs.getString(FN_TOKEN_CIPHERTEXT, null).isNullOrEmpty()
+        getDecryptedValue(FN_TOKEN_CIPHERTEXT, FN_TOKEN_IV).isNotBlank()
 
     override fun clearGatewayFunctionToken() {
         prefs.edit().remove(FN_TOKEN_CIPHERTEXT).remove(FN_TOKEN_IV).apply()
@@ -98,7 +98,7 @@ class AndroidKeystoreSecretStorage(context: Context) : SecretStorage {
         getDecryptedValue(REWARD_TOKEN_CIPHERTEXT, REWARD_TOKEN_IV)
 
     override fun hasRewardGatewayToken(): Boolean =
-        !prefs.getString(REWARD_TOKEN_CIPHERTEXT, null).isNullOrEmpty()
+        getDecryptedValue(REWARD_TOKEN_CIPHERTEXT, REWARD_TOKEN_IV).isNotBlank()
 
     override fun clearRewardGatewayToken() {
         prefs.edit().remove(REWARD_TOKEN_CIPHERTEXT).remove(REWARD_TOKEN_IV).apply()

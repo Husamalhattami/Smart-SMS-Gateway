@@ -718,9 +718,11 @@ class SupabaseClient(
         sentAtIso: String?,
         gatewayToken: String = "",
         attemptId: String? = null,
-        isUncertain: Boolean = false
+        isUncertain: Boolean = false,
+        gatewayId: String? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val cleanToken = gatewayToken.trim()
+        val cleanGatewayId = gatewayId?.trim()?.takeIf { it.isNotEmpty() }
         if (config.useEdgeFunctionForSubscribers && cleanToken.isNotBlank() &&
             !SupabaseKeySecurity.isServiceRoleKey(apiKey) && !SupabaseKeySecurity.isServiceRoleKey(cleanToken)
         ) {
@@ -740,6 +742,7 @@ class SupabaseClient(
                     put("errorMessage", errorMessage)
                     if (sentAtIso != null) put("sentAtIso", sentAtIso)
                     if (simLabel != null) put("simLabel", simLabel)
+                    if (cleanGatewayId != null) put("gatewayId", cleanGatewayId)
                     if (!attemptId.isNullOrBlank()) put("attemptId", attemptId)
                     if (isUncertain) put("isUncertain", true)
                 }
@@ -801,6 +804,7 @@ class SupabaseClient(
             put("error_message", errorMessage)
             if (sentAtIso != null) put("sent_at", sentAtIso)
             if (simLabel != null) put("sim_info", simLabel)
+            if (cleanGatewayId != null) put("gateway_id", cleanGatewayId)
             if (!attemptId.isNullOrBlank()) put("attempt_id", attemptId)
             if (isUncertain) put("is_uncertain", true)
         }
@@ -826,7 +830,7 @@ class SupabaseClient(
         val hasMissingColCode = firstErr.contains("PGRST204", ignoreCase = true) ||
             firstErr.contains("42703", ignoreCase = true) ||
             firstErr.contains("does not exist", ignoreCase = true)
-        val optionalCols = listOf("attempt_id", "is_uncertain", "sim_info", "retry_count", "error_message", "sent_at")
+        val optionalCols = listOf("attempt_id", "is_uncertain", "gateway_id", "sim_info", "retry_count", "error_message", "sent_at")
         val offendingCols = optionalCols.filter { firstErr.contains(it, ignoreCase = true) }.toSet()
         if (!hasMissingColCode && offendingCols.isEmpty()) {
             return@withContext Result.failure(firstAttempt.exceptionOrNull()!!)
@@ -1619,8 +1623,14 @@ class SupabaseClient(
             body.contains("permission denied", ignoreCase = true)
 
         return when {
-            isPermissionDenied ->
-                "تم رفض صلاحية قراءة $target ($code / 42501): لا يُسمح لدور anon بقراءة بيانات المشتركين مباشرة. استخدم دالة Edge Function الآمنة من الإعدادات دون منح anon صلاحية القراءة.$detailSuffix"
+            isPermissionDenied -> {
+                val lowerTable = tableName?.lowercase(Locale.ROOT).orEmpty()
+                if (lowerTable == "profiles" || lowerTable == "subscriptions" || lowerTable == "subscription_plans") {
+                    "تم رفض صلاحية قراءة $target ($code / 42501): لا يُسمح لدور anon بقراءة بيانات المشتركين مباشرة. استخدم دالة Edge Function الآمنة من الإعدادات دون منح anon صلاحية القراءة.$detailSuffix"
+                } else {
+                    "تم رفض صلاحية الوصول إلى جدول $target ($code / 42501): لا يُسمح لدور anon بقراءة أو تعديل طلبات التحقق مباشرة. أدخل واحفظ SMS_GATEWAY_TOKEN في إعدادات اتصال Supabase لاستخدام دالة otp-sms-gateway الآمنة دون منح anon صلاحية القراءة.$detailSuffix"
+                }
+            }
             code == 400 ->
                 "طلب غير صالح من Supabase عند قراءة $target (400): تحقق من أسماء الأعمدة أو صيغة الاستعلام.$detailSuffix"
             code == 401 ->

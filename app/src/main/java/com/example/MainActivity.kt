@@ -519,16 +519,16 @@ fun OtpGatewayRootScreen(
                             initialRewardToken = remember { viewModel.getStoredRewardToken() },
                             onSelectSim = viewModel::selectSim,
                             onRequestPhoneState = { phoneStateLauncher.launch(Manifest.permission.READ_PHONE_STATE) },
-                            onSaveSettings = { url, key, table, phoneCol, codeCol, msgCol, statusCol, poll, retries, tpl, boot ->
-                                viewModel.saveSettings(url, key, table, phoneCol, codeCol, msgCol, statusCol, poll, retries, tpl, boot)
+                            onSaveSettings = { url, key, table, phoneCol, codeCol, msgCol, statusCol, poll, retries, tpl, boot, gwToken ->
+                                viewModel.saveSettings(url, key, table, phoneCol, codeCol, msgCol, statusCol, poll, retries, tpl, boot, gwToken)
                                 subscribersViewModel.refreshSubscribers(silentIfUnconfigured = true)
                             },
                             onTestConnection = viewModel::testConnection,
                             onSaveSubscriberSettings = { profiles, subs, plans, nameCol, phoneCol, planCol, startCol, endCol, statusCol, optOutCol, renewalTpl, fnName, gwToken ->
                                 subscribersViewModel.saveSubscriberSettings(
-                                    profiles, subs, plans, nameCol, phoneCol, planCol, startCol, endCol, statusCol, optOutCol, renewalTpl, fnName, gwToken
+                                    profiles, subs, plans, nameCol, phoneCol, planCol, startCol, endCol, statusCol, optOutCol, renewalTpl, fnName, gwToken,
+                                    onSaved = { viewModel.refreshSecretFlags() }
                                 )
-                                viewModel.refreshSecretFlags()
                             },
                             onSaveRewardSettings = viewModel::saveRewardGatewaySettings,
                             onTestRewardConnection = viewModel::testRewardGatewayConnection,

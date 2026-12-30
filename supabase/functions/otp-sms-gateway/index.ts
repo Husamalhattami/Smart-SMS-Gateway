@@ -16,6 +16,7 @@ const OTP_TABLE = "otp_requests";
 const ALLOWED_OTP_STATUSES = new Set(["processing", "sent", "failed", "retrying"]);
 const ALLOWED_SOURCE_APPS = new Set([
   "smart_worker",
+  "smart_worker_account",
   "smart_worker_app",
   "smart-worker",
   "smartworker",
@@ -385,6 +386,9 @@ Deno.serve(async (req: Request) => {
       if (typeof body["simLabel"] === "string" && body["simLabel"].trim()) {
         payload["sim_info"] = body["simLabel"].trim().slice(0, 80);
       }
+      if (typeof body["gatewayId"] === "string" && body["gatewayId"].trim()) {
+        payload["gateway_id"] = body["gatewayId"].trim().slice(0, 64);
+      }
       if (attemptId) {
         payload["attempt_id"] = attemptId;
       }
@@ -401,43 +405,81 @@ Deno.serve(async (req: Request) => {
         ? `&or=(attempt_id.is.null,attempt_id.eq.${encodeURIComponent(attemptId)})`
         : "";
       const baseUpdateUrl = `${basePath}?id=eq.${encodeURIComponent(remoteId)}${guardSent}`;
-      const updateUrl = `${baseUpdateUrl}${guardAttempt}`;
       const patchHeaders = {
         ...serviceHeaders,
         "Content-Type": "application/json",
         Prefer: "return=representation",
       };
 
-      let res = await fetch(updateUrl, {
+      const optionalCols = [
+        "attempt_id",
+        "is_uncertain",
+        "gateway_id",
+        "sim_info",
+        "retry_count",
+        "error_message",
+        "sent_at",
+      ];
+      let currentPayload: Record<string, unknown> = { ...payload };
+      let includeAttemptGuard = Boolean(attemptId);
+      let res = await fetch(`${baseUpdateUrl}${includeAttemptGuard ? guardAttempt : ""}`, {
         method: "PATCH",
         headers: patchHeaders,
-        body: JSON.stringify(payload),
+        body: JSON.stringify(currentPayload),
       });
       let text = await res.text();
 
-      if (!res.ok) {
-        const missingOptional =
-          text.includes("PGRST204") ||
-          text.includes("42703") ||
-          text.includes("retry_count") ||
-          text.includes("error_message") ||
-          text.includes("sent_at") ||
-          text.includes("sim_info") ||
-          text.includes("attempt_id") ||
-          text.includes("is_uncertain");
-        if (!missingOptional) {
+      // Iteratively strip ONLY the specific missing optional column(s) so sent_at, sim_info,
+      // error_message, retry_count, and gateway_id are preserved whenever present in the schema.
+      for (let retry = 0; retry < optionalCols.length && !res.ok; retry++) {
+        const isMissingCol = text.includes("PGRST204") || text.includes("42703") || text.includes("does not exist");
+        const offending = optionalCols.filter((col) => text.includes(col));
+        if (!isMissingCol && offending.length === 0) {
           return jsonResponse({ code: "OTP_STATUS_ERROR", details: text.slice(0, 200) }, res.status);
         }
-        // Fallback omits attempt_id/is_uncertain filter and optional columns if schema hasn't migrated yet
-        res = await fetch(baseUpdateUrl, {
+        let changed = false;
+        if (offending.length > 0) {
+          for (const col of offending) {
+            if (col in currentPayload) {
+              delete currentPayload[col];
+              changed = true;
+            }
+            if (col === "attempt_id" && includeAttemptGuard) {
+              includeAttemptGuard = false;
+              changed = true;
+            }
+          }
+        }
+        if (!changed) {
+          // Unknown missing optional column: preserve core tracking fields first before minimal fallback
+          if (includeAttemptGuard) {
+            includeAttemptGuard = false;
+            changed = true;
+          } else if ("attempt_id" in currentPayload || "is_uncertain" in currentPayload || "sim_info" in currentPayload || "gateway_id" in currentPayload) {
+            delete currentPayload["attempt_id"];
+            delete currentPayload["is_uncertain"];
+            delete currentPayload["sim_info"];
+            delete currentPayload["gateway_id"];
+            changed = true;
+          } else {
+            currentPayload = { [statusCol]: status };
+            changed = true;
+          }
+        }
+        if (!changed) break;
+        res = await fetch(`${baseUpdateUrl}${includeAttemptGuard ? guardAttempt : ""}`, {
           method: "PATCH",
           headers: patchHeaders,
-          body: JSON.stringify({ [statusCol]: status }),
+          body: JSON.stringify(currentPayload),
         });
         text = await res.text();
-        if (!res.ok) {
+        if (!res.ok && Object.keys(currentPayload).length === 1) {
           return jsonResponse({ code: "OTP_STATUS_ERROR", details: text.slice(0, 200) }, res.status);
         }
+      }
+
+      if (!res.ok) {
+        return jsonResponse({ code: "OTP_STATUS_ERROR", details: text.slice(0, 200) }, res.status);
       }
 
       const updatedRows = safeJsonParse(text);
