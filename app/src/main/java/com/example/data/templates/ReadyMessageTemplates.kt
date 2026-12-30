@@ -132,7 +132,8 @@ data class ReadyMessageTemplate(
     val requiredVars: List<String> = emptyList(),
     val optionalVars: List<String> = emptyList(),
     val channel: String = "SMS",
-    val isActive: Boolean = true
+    val isActive: Boolean = true,
+    val renderRules: Map<String, Map<String, String>> = emptyMap()
 ) {
     val isSmsAllowed: Boolean
         get() = MessageTemplatesClient.isSmsChannel(channel)
@@ -360,11 +361,31 @@ object ReadyMessageCatalog {
      * - Any remaining raw `{VAR}` token in the rendered SMS body also fails validation so
      *   no unreplaced placeholder ever reaches a recipient phone.
      */
+    private fun applyRenderRules(
+        template: ReadyMessageTemplate,
+        values: Map<String, String>
+    ): Map<String, String> {
+        if (template.renderRules.isEmpty()) return values
+
+        val resolved = values.toMutableMap()
+        template.renderRules.forEach { (rawKey, rules) ->
+            val key = rawKey.trim()
+            val rawValue = resolveVariableValue(key, values) ?: return@forEach
+            val mappedValue = rules[rawValue]
+                ?: rules["default"]?.replace("{$key}", rawValue)
+            if (!mappedValue.isNullOrBlank()) {
+                resolved[key] = mappedValue
+            }
+        }
+        return resolved
+    }
+
     fun renderAndValidate(
         template: ReadyMessageTemplate,
         values: Map<String, String>
     ): TemplateRenderValidationResult {
-        val rendered = renderTemplate(template.body, values)
+        val resolvedValues = applyRenderRules(template, values)
+        val rendered = renderTemplate(template.body, resolvedValues)
         val missingRequired = template.requiredVars.filter { reqVar ->
             resolveVariableValue(reqVar, values).isNullOrBlank()
         }.distinct()

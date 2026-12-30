@@ -24,7 +24,8 @@ data class CentralMessageTemplate(
     val requiredVars: List<String>,
     val optionalVars: List<String>,
     val channel: String,
-    val isActive: Boolean
+    val isActive: Boolean,
+    val renderRules: Map<String, Map<String, String>> = emptyMap()
 ) {
     val isSmsAllowed: Boolean
         get() = MessageTemplatesClient.isSmsChannel(channel)
@@ -44,7 +45,8 @@ data class CentralMessageTemplate(
             requiredVars = requiredVars,
             optionalVars = optionalVars,
             channel = channel,
-            isActive = isActive
+            isActive = isActive,
+            renderRules = renderRules
         )
     }
 }
@@ -99,7 +101,7 @@ class MessageTemplatesClient(
         val firstAttempt = executeSelect(
             baseHttpUrl = baseHttpUrl,
             apiKey = cleanKey,
-            selectColumns = "template_key,title_ar,category,body_template,required_vars,optional_vars,channel,is_active"
+            selectColumns = "template_key,title_ar,category,body_template,required_vars,optional_vars,channel,is_active,render_rules"
         )
         val result = if (firstAttempt.isFailure) {
             val msg = firstAttempt.exceptionOrNull()?.message.orEmpty()
@@ -110,7 +112,7 @@ class MessageTemplatesClient(
                 executeSelect(
                     baseHttpUrl = baseHttpUrl,
                     apiKey = cleanKey,
-                    selectColumns = "template_key,title_ar,category,body_template,required_vars,optional_vars,channel"
+                    selectColumns = "template_key,title_ar,category,body_template,required_vars,optional_vars,channel,render_rules"
                 )
             } else {
                 firstAttempt
@@ -197,6 +199,7 @@ class MessageTemplatesClient(
         val channel = row["channel"]?.toString()?.trim().orEmpty()
         val required = parseStringList(row["required_vars"])
         val optional = parseStringList(row["optional_vars"])
+        val renderRules = parseRenderRules(row["render_rules"])
         val active = when (val flag = row["is_active"]) {
             null -> true
             is Boolean -> flag
@@ -212,8 +215,23 @@ class MessageTemplatesClient(
             requiredVars = required,
             optionalVars = optional,
             channel = channel,
-            isActive = active
+            isActive = active,
+            renderRules = renderRules
         )
+    }
+
+    private fun parseRenderRules(raw: Any?): Map<String, Map<String, String>> {
+        val outer = raw as? Map<*, *> ?: return emptyMap()
+        return outer.entries.mapNotNull { (rawKey, rawRule) ->
+            val key = rawKey?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val ruleMap = rawRule as? Map<*, *> ?: return@mapNotNull null
+            val values = ruleMap.entries.mapNotNull { (rawValue, rawResult) ->
+                val value = rawValue?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                val result = rawResult?.toString() ?: return@mapNotNull null
+                value to result
+            }.toMap()
+            key to values
+        }.toMap()
     }
 
     private fun parseStringList(raw: Any?): List<String> {
