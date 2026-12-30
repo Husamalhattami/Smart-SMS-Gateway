@@ -176,7 +176,7 @@ object ReadyMessageCatalog {
     private val placeholderRegex = Regex("\\{([a-zA-Z0-9_]+)\\}")
     // Supabase message_templates uses {{?KEY}}...{{/KEY}} for optional sections.
     private val optionalBlockRegex = Regex(
-        """\\{\\{\\?([a-zA-Z0-9_]+)\\}\\}(.*?)\\{\\{/\\1\\}\\}""",
+        """\{\{\?([a-zA-Z0-9_]+)\}\}(.*?)\{\{/\1\}\}""",
         setOf(RegexOption.DOT_MATCHES_ALL)
     )
 
@@ -335,8 +335,8 @@ object ReadyMessageCatalog {
 
     fun renderTemplate(body: String, values: Map<String, String>): String {
         val normalizedBody = body
-            .replace("\\r\\n", "\\n")
-            .replace("\\r", "\\n")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
 
         // Remove optional blocks with empty values, or unwrap them when a value is present.
         val withoutOptionalBlocks = optionalBlockRegex.replace(normalizedBody) { match ->
