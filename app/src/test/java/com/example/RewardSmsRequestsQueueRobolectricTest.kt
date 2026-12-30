@@ -199,7 +199,7 @@ class RewardSmsRequestsQueueRobolectricTest {
     @Test
     fun `otp row id 1 and reward row id 1 do not collide and sync to separate endpoints with expected status casing`() = runTest {
         configureBothQueues()
-        interceptor.otpPendingJson = """[{"id":"1","phone":"771111111","otp_code":"112233","status":"pending"}]"""
+        interceptor.otpPendingJson = """[{"id":"1","phone":"771111111","otp_code":"112233","message":"رمز التحقق: 112233","status":"pending"}]"""
         interceptor.rewardPendingJson = """
             [{
               "id": "1",
@@ -210,6 +210,7 @@ class RewardSmsRequestsQueueRobolectricTest {
               "reward_value": "1000 ريال",
               "reward_reason": "أفضل أداء",
               "reward_details": "تُستخدم داخل التطبيق",
+              "message": "مبروك سعيد علي، تم منحك مكافأة رصيد بقيمة 1000 ريال.",
               "source_app": "smart_worker",
               "is_authorized": true,
               "status": "PENDING",

@@ -27,7 +27,7 @@ data class GatewayConfig(
     val statusColumn: String = "status",
     val pollIntervalSeconds: Int = 3,
     val maxRetries: Int = 1,
-    val smsTemplate: String = "رمز التحقق الخاص بك في تطبيق حساب العامل الذكي هو: {code}",
+    val smsTemplate: String = "",
     val selectedSubscriptionId: Int = -1,
     val gatewayEnabled: Boolean = false,
     val autoStartOnBoot: Boolean = true,
@@ -69,8 +69,7 @@ data class GatewayConfig(
         const val DEFAULT_EDGE_FUNCTION_NAME = "get-subscribers"
         const val DEFAULT_OTP_FUNCTION_NAME = "otp-sms-gateway"
         const val DEFAULT_REWARD_FUNCTION_NAME = "reward-sms-gateway"
-        const val DEFAULT_RENEWAL_TEMPLATE =
-            "مرحبًا بك 🌟\nنود إشعارك بأن باقتك الحالية في تطبيق حساب العامل الذكي قاربت على الانتهاء.\nيرجى تجديد باقتك قبل انتهاء صلاحيتها لضمان استمرار الاستفادة من خدمات التطبيق دون انقطاع.\nشكرًا لثقتك بنا ❤️"
+        const val DEFAULT_RENEWAL_TEMPLATE = ""
     }
 }
 
@@ -174,9 +173,7 @@ class GatewayPreferences(private val context: Context) {
             statusColumn = prefs[Keys.STATUS_COLUMN]?.ifBlank { "status" } ?: "status",
             pollIntervalSeconds = (prefs[Keys.POLL_INTERVAL_SECONDS] ?: 3).coerceIn(2, 300),
             maxRetries = (prefs[Keys.MAX_RETRIES] ?: 1).coerceIn(0, 10),
-            smsTemplate = prefs[Keys.SMS_TEMPLATE]?.ifBlank {
-                "رمز التحقق الخاص بك في تطبيق حساب العامل الذكي هو: {code}"
-            } ?: "رمز التحقق الخاص بك في تطبيق حساب العامل الذكي هو: {code}",
+            smsTemplate = prefs[Keys.SMS_TEMPLATE].orEmpty(),
             selectedSubscriptionId = prefs[Keys.SELECTED_SUB_ID] ?: -1,
             gatewayEnabled = prefs[Keys.GATEWAY_ENABLED] ?: false,
             autoStartOnBoot = prefs[Keys.AUTO_START_BOOT] ?: true,

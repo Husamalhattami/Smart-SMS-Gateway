@@ -210,7 +210,8 @@ class RewardGatewayRobolectricTest {
               "reward_reason": "تجديد الاشتراك مبكراً",
               "reward_details": "صالح لمدة 30 يوماً داخل التطبيق",
               "source_app": "smart_worker",
-              "is_authorized": true
+              "is_authorized": true,
+              "message": "حساب العامل الذكي\nمرحباً أحمد محمد، تم منحك رصيد مجاني بقيمة 500 ريال\nالسبب: تجديد الاشتراك مبكراً\nصالح لمدة 30 يوماً داخل التطبيق"
             }]
         """.trimIndent()
 
@@ -305,6 +306,7 @@ class RewardGatewayRobolectricTest {
               "reward_type": "خصم",
               "reward_value": "20%",
               "reward_reason": "إحالة صديق",
+              "message": "مبروك ياسر، تم منحك خصم 20% لإحالة صديق.",
               "source_app": "smart_worker"
             }]
         """.trimIndent()
@@ -321,6 +323,7 @@ class RewardGatewayRobolectricTest {
               "recipient_name": "ياسر",
               "reward_type": "خصم",
               "reward_value": "20%",
+              "message": "مبروك ياسر، تم منحك خصم 20% لإحالة صديق.",
               "source_app": "smart_worker"
             }]
         """.trimIndent()
@@ -345,7 +348,14 @@ class RewardGatewayRobolectricTest {
                 phoneRaw = "770001122",
                 phoneNormalized = "+967770001122",
                 otpCode = "-",
-                messageBody = PhoneNumberNormalizer.buildRewardMessageBody("علي", "نقاط", "50", "اختبار", "تفاصيل"),
+                messageBody = PhoneNumberNormalizer.buildRewardMessageBody(
+                    recipientName = "علي",
+                    rewardType = "نقاط",
+                    rewardValue = "50",
+                    rewardReason = "اختبار",
+                    rewardDetails = "تفاصيل",
+                    customMessage = "مبروك علي، تم منحك 50 نقطة."
+                ),
                 status = OtpStatus.FAILED,
                 maxRetries = 3,
                 lastError = "خطأ شبكة",
@@ -439,6 +449,7 @@ class RewardGatewayRobolectricTest {
               "reward_value": "7 أيام",
               "reward_reason": "إنجاز متميز",
               "reward_details": "تُضاف تلقائياً من حساب العامل الذكي",
+              "message": "مبروك مازن، تم منحك 7 أيام مجانية لإنجاز متميز.",
               "source_app": "smart_worker"
             }]
         """.trimIndent()

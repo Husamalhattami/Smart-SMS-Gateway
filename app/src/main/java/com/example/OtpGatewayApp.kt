@@ -8,6 +8,7 @@ import com.example.data.local.AndroidKeystoreSecretStorage
 import com.example.data.local.AppDatabase
 import com.example.data.local.GatewayPreferences
 import com.example.data.local.SecretStorage
+import com.example.data.remote.MessageTemplatesClient
 import com.example.data.remote.RewardSmsGatewayClient
 import com.example.data.remote.SupabaseClient
 import com.example.sms.AndroidSmsDispatcher
@@ -27,6 +28,8 @@ class OtpGatewayApp : Application() {
         private set
     lateinit var rewardGatewayClient: RewardSmsGatewayClient
         private set
+    lateinit var messageTemplatesClient: MessageTemplatesClient
+        private set
     lateinit var simCardManager: SimCardManager
         private set
     lateinit var smsDispatcher: AndroidSmsDispatcher
@@ -43,6 +46,7 @@ class OtpGatewayApp : Application() {
         secretStorage = AndroidKeystoreSecretStorage(this)
         supabaseClient = SupabaseClient()
         rewardGatewayClient = RewardSmsGatewayClient()
+        messageTemplatesClient = MessageTemplatesClient()
         simCardManager = SimCardManager(this)
         smsDispatcher = AndroidSmsDispatcher(this)
         readinessChecker = DeviceReadinessChecker(this)

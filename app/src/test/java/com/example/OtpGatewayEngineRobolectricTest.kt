@@ -63,7 +63,7 @@ private class FakeSecretStorage(
 }
 
 private class FakeSupabaseInterceptor : Interceptor {
-    var pendingRowsJson = """[{"id":"req-101","phone":"771234567","otp_code":"654321","status":"pending"}]"""
+    var pendingRowsJson = """[{"id":"req-101","phone":"771234567","otp_code":"654321","message":"رمز التحقق: 654321","status":"pending"}]"""
     var claimedCount = 0
     val statusUpdates = mutableListOf<String>()
 
@@ -180,7 +180,7 @@ class OtpGatewayEngineRobolectricTest {
         assertTrue(lastSent.text.contains("654321"))
 
         // Second cycle even if Supabase returned the same row again must NOT send twice
-        interceptor.pendingRowsJson = """[{"id":"req-101","phone":"771234567","otp_code":"654321","status":"pending"}]"""
+        interceptor.pendingRowsJson = """[{"id":"req-101","phone":"771234567","otp_code":"654321","message":"رمز التحقق: 654321","status":"pending"}]"""
         val cycle2 = engine.runCycle()
         assertEquals(0, cycle2.fetchedCount)
         assertEquals(0, cycle2.dispatchedCount)
@@ -280,7 +280,7 @@ class OtpGatewayEngineRobolectricTest {
             val url = req.url.toString()
             val body = when {
                 req.method == "GET" && url.contains("status=eq.pending") ->
-                    """[{"id":"rls-1","phone":"771234567","otp_code":"998877","status":"pending"}]"""
+                    """[{"id":"rls-1","phone":"771234567","otp_code":"998877","message":"رمز التحقق: 998877","status":"pending"}]"""
                 req.method == "PATCH" && url.contains("status=eq.pending") ->
                     """[{"id":"rls-1","status":"processing"}]"""
                 // Simulate RLS silently filtering UPDATE -> HTTP 200 with []
@@ -341,7 +341,7 @@ class OtpGatewayEngineRobolectricTest {
             val url = req.url.toString()
             val (code, body) = when {
                 req.method == "GET" && url.contains("status=eq.pending") ->
-                    200 to """[{"id":"deny-1","phone":"771234567","otp_code":"112233","status":"pending"}]"""
+                    200 to """[{"id":"deny-1","phone":"771234567","otp_code":"112233","message":"رمز التحقق: 112233","status":"pending"}]"""
                 req.method == "PATCH" ->
                     403 to """{"code":"42501","message":"permission denied for table otp_requests"}"""
                 else -> 200 to "[]"
@@ -397,7 +397,7 @@ class OtpGatewayEngineRobolectricTest {
                 url.contains("/functions/v1/get-subscribers") ->
                     404 to """{"code":"NOT_FOUND","message":"Function not found"}"""
                 req.method == "GET" && url.contains("/rest/v1/otp_requests") && url.contains("status=eq.pending") ->
-                    200 to if (pending) """[{"id":"fb-1","phone":"771234567","otp_code":"445566","status":"pending"}]""" else "[]"
+                    200 to if (pending) """[{"id":"fb-1","phone":"771234567","otp_code":"445566","message":"رمز التحقق: 445566","status":"pending"}]""" else "[]"
                 req.method == "PATCH" && url.contains("/rest/v1/otp_requests") && url.contains("status=eq.pending") -> {
                     pending = false
                     200 to """[{"id":"fb-1","status":"processing"}]"""
@@ -463,7 +463,7 @@ class OtpGatewayEngineRobolectricTest {
                 req.method == "GET" && url.contains("status=eq.pending") ->
                     200 to "[]"
                 req.method == "GET" && url.contains("status=eq.PENDING") ->
-                    200 to if (!claimedUpper) """[{"id":"up-1","phone":"771234567","otp_code":"334455","status":"PENDING"}]""" else "[]"
+                    200 to if (!claimedUpper) """[{"id":"up-1","phone":"771234567","otp_code":"334455","message":"رمز التحقق: 334455","status":"PENDING"}]""" else "[]"
                 req.method == "PATCH" && url.contains("status=eq.PENDING") && bodyStr.contains("gateway_id") ->
                     400 to """{"code":"42703","message":"column otp_requests.gateway_id does not exist"}"""
                 req.method == "PATCH" && url.contains("status=eq.PENDING") -> {
@@ -518,6 +518,7 @@ class OtpGatewayEngineRobolectricTest {
                 "id": "sw-clean-1",
                 "phone": "771234567",
                 "otp_code": "111222",
+                "message": "رمز التحقق: 111222",
                 "status": "pending",
                 "source_app": "\u200B\"SMART_WORKER\"\uFEFF\u00A0",
                 "is_authorized": true
@@ -526,6 +527,7 @@ class OtpGatewayEngineRobolectricTest {
                 "id": "sw-flag-false",
                 "phone": "771234568",
                 "otp_code": "333444",
+                "message": "رمز التحقق: 333444",
                 "status": "pending",
                 "source_app": "smart_worker",
                 "is_authorized": false
@@ -534,6 +536,7 @@ class OtpGatewayEngineRobolectricTest {
                 "id": "sw-flag-f",
                 "phone": "771234569",
                 "otp_code": "555666",
+                "message": "رمز التحقق: 555666",
                 "status": "pending",
                 "source_app": "smart_worker",
                 "is_authorized": "f"
@@ -542,6 +545,7 @@ class OtpGatewayEngineRobolectricTest {
                 "id": "evil-src-1",
                 "phone": "771234570",
                 "otp_code": "777888",
+                "message": "رمز التحقق: 777888",
                 "status": "pending",
                 "source_app": "smart_worker_fake",
                 "is_authorized": true
@@ -612,7 +616,7 @@ class OtpGatewayEngineRobolectricTest {
             val url = req.url.toString()
             val body = when {
                 url.contains("status=eq.pending") ->
-                    """[{"id":"p1","phone":"771234567","otp_code":"123456","status":"pending","source_app":"smart_worker","is_authorized":false}]"""
+                    """[{"id":"p1","phone":"771234567","otp_code":"123456","message":"رمز التحقق: 123456","status":"pending","source_app":"smart_worker","is_authorized":false}]"""
                 else -> """[{"id":"p1","status":"pending"}]"""
             }
             Response.Builder()
@@ -665,7 +669,7 @@ class OtpGatewayEngineRobolectricTest {
                 val resp = when {
                     bodyStr.contains("\"fetch_pending_otp\"") -> {
                         if (pending) {
-                            """{"service":"otp-sms-gateway","requests":[{"id":"otp-edge-1","phone":"771234567","otp_code":"556677","status":"pending","source_app":"smart_worker","is_authorized":true}],"unauthorizedPendingCount":0,"untrustedSourceCount":0}"""
+                            """{"service":"otp-sms-gateway","requests":[{"id":"otp-edge-1","phone":"771234567","otp_code":"556677","message":"رمز التحقق: 556677","status":"pending","source_app":"smart_worker","is_authorized":true}],"unauthorizedPendingCount":0,"untrustedSourceCount":0}"""
                         } else {
                             """{"service":"otp-sms-gateway","requests":[],"unauthorizedPendingCount":0,"untrustedSourceCount":0}"""
                         }
@@ -790,7 +794,7 @@ class OtpGatewayEngineRobolectricTest {
             val url = req.url.toString()
             val body = when {
                 req.method == "GET" && url.contains("status=eq.pending") ->
-                    """[{"id":"stuck-1","phone":"771234567","otp_code":"121212","status":"pending","source_app":"smart_worker","is_authorized":true}]"""
+                    """[{"id":"stuck-1","phone":"771234567","otp_code":"121212","message":"رمز التحقق: 121212","status":"pending","source_app":"smart_worker","is_authorized":true}]"""
                 req.method == "PATCH" && url.contains("status=eq.pending") -> "[]"
                 else -> "[]"
             }
@@ -973,8 +977,8 @@ class OtpGatewayEngineRobolectricTest {
                 }
                 req.method == "GET" && url.contains("status=eq.pending") -> {
                     200 to """[
-                        {"id":"fast-1","phone":"771111111","otp_code":"111111","status":"pending"},
-                        {"id":"fast-2","phone":"772222222","otp_code":"222222","status":"pending"}
+                        {"id":"fast-1","phone":"771111111","otp_code":"111111","message":"رمز التحقق: 111111","status":"pending"},
+                        {"id":"fast-2","phone":"772222222","otp_code":"222222","message":"رمز التحقق: 222222","status":"pending"}
                     ]"""
                 }
                 req.method == "PATCH" && url.contains("status=eq.pending") -> {
@@ -1106,8 +1110,8 @@ class OtpGatewayEngineRobolectricTest {
             val body = when {
                 req.method == "GET" && url.contains("status=eq.pending") ->
                     """[
-                        {"id":"dup-a","phone":"771234567","otp_code":"654321","status":"pending"},
-                        {"id":"dup-b","phone":"0771234567","otp_code":"654321","status":"pending"}
+                        {"id":"dup-a","phone":"771234567","otp_code":"654321","message":"رمز التحقق: 654321","status":"pending"},
+                        {"id":"dup-b","phone":"0771234567","otp_code":"654321","message":"رمز التحقق: 654321","status":"pending"}
                     ]"""
                 req.method == "PATCH" && url.contains("status=eq.pending") ->
                     """[{"id":"ok","status":"processing"}]"""
@@ -1609,9 +1613,9 @@ class OtpGatewayEngineRobolectricTest {
             val body = when {
                 req.method == "GET" && url.contains("status=eq.pending") ->
                     """[
-                        {"id":"tap-1","phone":"775556667","otp_code":"909090","status":"pending"},
-                        {"id":"tap-2","phone":"775556667","otp_code":"909090","status":"pending"},
-                        {"id":"tap-3","phone":"0775556667","otp_code":"909090","status":"pending"}
+                        {"id":"tap-1","phone":"775556667","otp_code":"909090","message":"رمز التحقق: 909090","status":"pending"},
+                        {"id":"tap-2","phone":"775556667","otp_code":"909090","message":"رمز التحقق: 909090","status":"pending"},
+                        {"id":"tap-3","phone":"0775556667","otp_code":"909090","message":"رمز التحقق: 909090","status":"pending"}
                     ]"""
                 req.method == "PATCH" && url.contains("status=eq.pending") ->
                     """[{"id":"ok","status":"processing"}]"""

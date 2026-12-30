@@ -100,8 +100,25 @@ class PhoneNumberNormalizerTest {
             customMessage = "مبروك أحمد\\nتم منحك مكافأة\\r\\nشكراً لجهودك"
         )
         assertEquals(
-            "حساب العامل الذكي\nعزيزي أحمد، تم منحك مكافأة: رصيد - 1000\nالسبب: تميّز\nمبروك أحمد\nتم منحك مكافأة\nشكراً لجهودك",
+            "مبروك أحمد\nتم منحك مكافأة\nشكراً لجهودك",
             reward
+        )
+
+        // Blank template/customMessage must return empty string (zero local hardcoded fallback).
+        assertEquals(
+            "",
+            PhoneNumberNormalizer.buildMessageBody(template = "", otpCode = "123456", customMessage = null)
+        )
+        assertEquals(
+            "",
+            PhoneNumberNormalizer.buildRewardMessageBody(
+                recipientName = "أحمد",
+                rewardType = "رصيد",
+                rewardValue = "1000",
+                rewardReason = "تميّز",
+                rewardDetails = null,
+                customMessage = null
+            )
         )
     }
 }

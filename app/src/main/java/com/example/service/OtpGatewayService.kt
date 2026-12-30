@@ -71,6 +71,10 @@ class OtpGatewayService : Service() {
                 ensureForeground()
                 registerNetworkCallbackIfNeeded()
                 startCountsObserverIfNeeded()
+                serviceScope.launch {
+                    val app = applicationContext as OtpGatewayApp
+                    app.engine.recoverAndSyncOnStartup()
+                }
                 startPollingLoopIfNeeded()
                 wakeSignal.complete(Unit)
                 return START_STICKY
@@ -79,6 +83,10 @@ class OtpGatewayService : Service() {
                 ensureForeground()
                 registerNetworkCallbackIfNeeded()
                 startCountsObserverIfNeeded()
+                serviceScope.launch {
+                    val app = applicationContext as OtpGatewayApp
+                    app.engine.recoverAndSyncOnStartup()
+                }
                 startPollingLoopIfNeeded()
                 GatewayWatchdogJobService.schedule(applicationContext)
                 return START_STICKY
@@ -87,7 +95,9 @@ class OtpGatewayService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        // Gracefully yield on Android 15+ dataSync FGS time limit so OS doesn't crash the app
+        // Reschedule watchdog before yielding on Android 15+ dataSync FGS time limit
+        // so stale SENDING/processing requests are still recovered automatically.
+        runCatching { GatewayWatchdogJobService.schedule(applicationContext) }
         stopPollingAndService()
     }
 

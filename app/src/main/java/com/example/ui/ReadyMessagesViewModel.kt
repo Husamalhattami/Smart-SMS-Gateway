@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -454,10 +455,13 @@ class ReadyMessageSender(
 data class ReadyMessagesUiState(
     val selectedCategory: ReadyTemplateCategory = ReadyTemplateCategory.ALL,
     val searchQuery: String = "",
-    val templates: List<ReadyMessageTemplate> = ReadyMessageCatalog.templates,
-    val selectedTemplate: ReadyMessageTemplate = ReadyMessageCatalog.templates.first(),
+    val allTemplates: List<ReadyMessageTemplate> = emptyList(),
+    val templates: List<ReadyMessageTemplate> = emptyList(),
+    val selectedTemplate: ReadyMessageTemplate? = null,
+    val isLoadingTemplates: Boolean = false,
+    val templatesError: String? = null,
     val variableValues: Map<String, String> = emptyMap(),
-    val editableMessageText: String = ReadyMessageCatalog.templates.first().body,
+    val editableMessageText: String = "",
     val isMessageManuallyEdited: Boolean = false,
     val recipientMode: ReadyRecipientMode = ReadyRecipientMode.SUBSCRIBER,
     val selectedSubscriber: SubscriberInfo? = null,
@@ -511,10 +515,16 @@ data class ReadyMessagesUiState(
     val hasValidSingleRecipient: Boolean
         get() = resolvedRecipientPhoneResult is PhoneNormalizationResult.Valid
 
+    val isSelectedTemplateSmsAllowed: Boolean
+        get() = selectedTemplate?.isSmsAllowed == true
+
     val canInitiateSend: Boolean
         get() = !isSending &&
             hasSendSmsPermission &&
             hasValidSingleRecipient &&
+            templatesError == null &&
+            selectedTemplate != null &&
+            selectedTemplate.isSmsAllowed &&
             PhoneNumberNormalizer.normalizeMessageFormatting(editableMessageText).isNotEmpty() &&
             unfilledPlaceholders.isEmpty()
 }
@@ -539,6 +549,11 @@ fun formatMissingVariablesErrorArabic(placeholders: List<String>): String {
     return "يرجى تعبئة المتغيرات الناقصة قبل الإرسال: ${labels.joinToString("، ")}. يمكنك تعبئتها في الحقول أعلاه أو حذفها من نص الرسالة."
 }
 
+private fun formatChannelBlockedErrorArabic(template: ReadyMessageTemplate): String {
+    val ch = template.channel.trim().ifBlank { "غير محددة" }
+    return "هذا القالب (${template.id}) مخصّص لقناة أخرى ($ch) ولا يُسمح بإرساله عبر SMS."
+}
+
 class ReadyMessagesViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as OtpGatewayApp
@@ -554,6 +569,9 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
+    @Volatile
+    private var lastLoadedSupabaseUrl: String? = null
+
     init {
         viewModelScope.launch {
             app.preferences.configFlow.collect { config ->
@@ -563,6 +581,13 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
                         selectedSubscriptionId = config.selectedSubscriptionId,
                         selectedSimLabel = label
                     )
+                }
+                val normalizedUrl = config.supabaseUrl.trim().trimEnd('/')
+                if (lastLoadedSupabaseUrl == null ||
+                    (normalizedUrl.isNotBlank() && normalizedUrl != lastLoadedSupabaseUrl)
+                ) {
+                    lastLoadedSupabaseUrl = normalizedUrl
+                    refreshTemplatesFromSupabase()
                 }
             }
         }
@@ -577,6 +602,73 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
             ManualSmsStatusTracker.recentHistory.collect { history ->
                 _uiState.update { it.copy(recentHistory = history) }
             }
+        }
+    }
+
+    fun refreshTemplatesFromSupabase() {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingTemplates = true,
+                    templatesError = null
+                )
+            }
+
+            val config = app.preferences.configFlow.first()
+            val apiKey = app.secretStorage.getSupabaseApiKey()
+            lastLoadedSupabaseUrl = config.supabaseUrl.trim().trimEnd('/')
+
+            val result = app.messageTemplatesClient.fetchTemplates(config, apiKey)
+            result.fold(
+                onSuccess = { remoteTemplates ->
+                    val mapped = remoteTemplates.map { it.toReadyMessageTemplate() }
+                    _uiState.update { state ->
+                        val filtered = ReadyMessageCatalog.filterTemplates(
+                            category = state.selectedCategory,
+                            query = state.searchQuery,
+                            source = mapped
+                        )
+                        val prevId = state.selectedTemplate?.id
+                        val nextSelected = mapped.firstOrNull { it.id == prevId }
+                            ?: filtered.firstOrNull { it.isSmsAllowed }
+                            ?: filtered.firstOrNull()
+                            ?: mapped.firstOrNull { it.isSmsAllowed }
+                            ?: mapped.firstOrNull()
+                        val selectionChanged = nextSelected?.id != prevId
+                        val nextText = when {
+                            nextSelected == null -> ""
+                            state.isMessageManuallyEdited && !selectionChanged -> state.editableMessageText
+                            else -> ReadyMessageCatalog.renderTemplate(nextSelected.body, state.variableValues)
+                        }
+                        state.copy(
+                            allTemplates = mapped,
+                            templates = filtered,
+                            selectedTemplate = nextSelected,
+                            editableMessageText = nextText,
+                            isMessageManuallyEdited = if (selectionChanged) false else state.isMessageManuallyEdited,
+                            isLoadingTemplates = false,
+                            templatesError = null,
+                            validationError = null
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    val message = err.message?.takeIf { it.isNotBlank() }
+                        ?: "تعذر تحميل القوالب من قاعدة البيانات Supabase."
+                    _uiState.update { state ->
+                        state.copy(
+                            allTemplates = emptyList(),
+                            templates = emptyList(),
+                            selectedTemplate = null,
+                            editableMessageText = "",
+                            isMessageManuallyEdited = false,
+                            isLoadingTemplates = false,
+                            templatesError = message,
+                            showConfirmDialog = false
+                        )
+                    }
+                }
+            )
         }
     }
 
@@ -595,7 +687,11 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
         _uiState.update { state ->
             state.copy(
                 selectedCategory = category,
-                templates = ReadyMessageCatalog.filterTemplates(category, state.searchQuery)
+                templates = ReadyMessageCatalog.filterTemplates(
+                    category = category,
+                    query = state.searchQuery,
+                    source = state.allTemplates
+                )
             )
         }
     }
@@ -604,7 +700,11 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
         _uiState.update { state ->
             state.copy(
                 searchQuery = query,
-                templates = ReadyMessageCatalog.filterTemplates(state.selectedCategory, query)
+                templates = ReadyMessageCatalog.filterTemplates(
+                    category = state.selectedCategory,
+                    query = query,
+                    source = state.allTemplates
+                )
             )
         }
     }
@@ -612,11 +712,16 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
     fun selectTemplate(template: ReadyMessageTemplate) {
         _uiState.update { state ->
             val rendered = ReadyMessageCatalog.renderTemplate(template.body, state.variableValues)
+            val channelError = if (!template.isSmsAllowed) {
+                formatChannelBlockedErrorArabic(template)
+            } else {
+                null
+            }
             state.copy(
                 selectedTemplate = template,
                 editableMessageText = rendered,
                 isMessageManuallyEdited = false,
-                validationError = null
+                validationError = channelError
             )
         }
     }
@@ -626,10 +731,11 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
             val updatedVars = state.variableValues.toMutableMap().apply {
                 put(key, value)
             }
-            val nextText = if (state.isMessageManuallyEdited) {
+            val selected = state.selectedTemplate
+            val nextText = if (state.isMessageManuallyEdited || selected == null) {
                 state.editableMessageText
             } else {
-                ReadyMessageCatalog.renderTemplate(state.selectedTemplate.body, updatedVars)
+                ReadyMessageCatalog.renderTemplate(selected.body, updatedVars)
             }
             state.copy(
                 variableValues = updatedVars,
@@ -651,10 +757,12 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
 
     fun resetMessageToTemplate() {
         _uiState.update { state ->
-            val rendered = ReadyMessageCatalog.renderTemplate(
-                state.selectedTemplate.body,
-                state.variableValues
-            )
+            val selected = state.selectedTemplate
+            val rendered = if (selected != null) {
+                ReadyMessageCatalog.renderTemplate(selected.body, state.variableValues)
+            } else {
+                ""
+            }
             state.copy(
                 editableMessageText = rendered,
                 isMessageManuallyEdited = false,
@@ -698,10 +806,11 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
                 updatedVars["date"] = nextDate
             }
 
-            val nextText = if (state.isMessageManuallyEdited) {
+            val selected = state.selectedTemplate
+            val nextText = if (state.isMessageManuallyEdited || selected == null) {
                 state.editableMessageText
             } else {
-                ReadyMessageCatalog.renderTemplate(state.selectedTemplate.body, updatedVars)
+                ReadyMessageCatalog.renderTemplate(selected.body, updatedVars)
             }
 
             state.copy(
@@ -726,10 +835,11 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
             if (updatedVars["name"].isNullOrBlank() || updatedVars["name"] == prevName) {
                 updatedVars["name"] = cleanName
             }
-            val nextText = if (state.isMessageManuallyEdited) {
+            val selected = state.selectedTemplate
+            val nextText = if (state.isMessageManuallyEdited || selected == null) {
                 state.editableMessageText
             } else {
-                ReadyMessageCatalog.renderTemplate(state.selectedTemplate.body, updatedVars)
+                ReadyMessageCatalog.renderTemplate(selected.body, updatedVars)
             }
             state.copy(
                 manualRecipientName = name,
@@ -752,6 +862,19 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
         if (state.isSending) return
         if (!hasPerm) {
             val msg = "صلاحية إرسال الرسائل (SEND_SMS) غير ممنوحة."
+            _uiState.update { it.copy(validationError = msg) }
+            _snackbarEvents.tryEmit(msg)
+            return
+        }
+        val selected = state.selectedTemplate
+        if (selected == null || state.templatesError != null) {
+            val msg = state.templatesError ?: "لم يتم اختيار قالب معتمد من قاعدة البيانات Supabase."
+            _uiState.update { it.copy(validationError = msg) }
+            _snackbarEvents.tryEmit(msg)
+            return
+        }
+        if (!selected.isSmsAllowed) {
+            val msg = formatChannelBlockedErrorArabic(selected)
             _uiState.update { it.copy(validationError = msg) }
             _snackbarEvents.tryEmit(msg)
             return
@@ -801,6 +924,20 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
             return
         }
 
+        val selected = snapshot.selectedTemplate
+        if (selected == null || snapshot.templatesError != null) {
+            val msg = snapshot.templatesError ?: "لم يتم اختيار قالب معتمد من قاعدة البيانات Supabase."
+            _uiState.update { it.copy(showConfirmDialog = false, validationError = msg) }
+            _snackbarEvents.tryEmit(msg)
+            return
+        }
+        if (!selected.isSmsAllowed) {
+            val msg = formatChannelBlockedErrorArabic(selected)
+            _uiState.update { it.copy(showConfirmDialog = false, validationError = msg) }
+            _snackbarEvents.tryEmit(msg)
+            return
+        }
+
         val phoneRaw = snapshot.resolvedRecipientPhoneRaw
         if (phoneRaw.isBlank()) {
             val msg = "يرجى اختيار مشترك واحد أو إدخال رقم هاتف صحيح أولاً."
@@ -837,7 +974,7 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
                 val outcome = sender.sendSingleMessage(
                     rawPhone = phoneRaw,
                     recipientName = snapshot.resolvedRecipientName,
-                    templateName = snapshot.selectedTemplate.name,
+                    templateName = "${selected.name} (${selected.id})",
                     messageBody = normalizedBody,
                     subscriptionId = snapshot.selectedSubscriptionId
                 )

@@ -62,7 +62,9 @@ class SmsStatusReceiver : BroadcastReceiver() {
                                 errorCode = errorCode,
                                 isLastPart = isLastPart,
                                 attemptId = attemptId,
-                                requireMatchingAttemptId = true
+                                requireMatchingAttemptId = true,
+                                partIndex = partIndex,
+                                totalParts = totalParts
                             )
                         }
                         ACTION_SMS_DELIVERED -> {
@@ -70,7 +72,10 @@ class SmsStatusReceiver : BroadcastReceiver() {
                                 messageId = messageId,
                                 resultCode = resultCode,
                                 attemptId = attemptId,
-                                requireMatchingAttemptId = true
+                                requireMatchingAttemptId = true,
+                                partIndex = partIndex,
+                                totalParts = totalParts,
+                                isLastPart = isLastPart
                             )
                         }
                     }

@@ -9,6 +9,7 @@ import com.example.data.local.AppDatabase
 import com.example.data.remote.SubscriberInfo
 import com.example.data.remote.SubscriptionStatus
 import com.example.data.templates.ReadyMessageCatalog
+import com.example.data.templates.ReadyMessageTemplate
 import com.example.data.templates.ReadyTemplateCategory
 import com.example.sms.ImmediateDispatchResult
 import com.example.sms.SmsDispatcher
@@ -81,54 +82,78 @@ class ReadyMessagesRobolectricTest {
     }
 
     @Test
-    fun catalog_containsAllTwelveRequiredArabicTemplatesWithValidMetadata() {
-        val requiredNames = listOf(
-            "رسالة ترحيب بمستخدم جديد",
-            "تأكيد تسجيل حساب",
-            "إشعار تفعيل الاشتراك",
-            "إشعار تجديد الاشتراك",
-            "تنبيه قرب انتهاء الاشتراك",
-            "إشعار انتهاء الاشتراك",
-            "إشعار استلام دفعة",
-            "إشعار نجاح عملية دفع",
-            "إشعار منح مكافأة",
-            "إشعار استلام نقاط دعوة",
-            "رسالة شكر للمستخدم",
-            "رسالة إدارية عامة"
+    fun catalog_hasNoHardcodedLocalTemplatesBundled() {
+        assertTrue(
+            "All hardcoded local templates must be removed; Supabase public.message_templates is the sole source.",
+            ReadyMessageCatalog.templates.isEmpty()
         )
-
-        val actualNames = ReadyMessageCatalog.templates.map { it.name }
-        assertTrue(ReadyMessageCatalog.templates.size >= 12)
-        requiredNames.forEach { expected ->
-            assertTrue("Missing required template: $expected", actualNames.contains(expected))
-        }
-
-        val uniqueIds = ReadyMessageCatalog.templates.map { it.id }.toSet()
-        assertEquals(ReadyMessageCatalog.templates.size, uniqueIds.size)
-
-        ReadyMessageCatalog.templates.forEach { tpl ->
-            assertTrue(tpl.name.isNotBlank())
-            assertTrue(tpl.body.isNotBlank())
-            assertTrue(tpl.category != ReadyTemplateCategory.ALL)
-        }
     }
+
+    private fun sampleDbTemplates(): List<ReadyMessageTemplate> = listOf(
+        ReadyMessageTemplate(
+            id = "db_subscription_activated",
+            name = "إشعار تفعيل الاشتراك",
+            category = ReadyTemplateCategory.SUBSCRIPTIONS,
+            body = "مرحباً {name}، تم تفعيل اشتراكك في {plan} حتى {date}.",
+            requiredVars = listOf("name", "plan", "date"),
+            channel = "sms",
+            isActive = true
+        ),
+        ReadyMessageTemplate(
+            id = "db_payment_received",
+            name = "إشعار استلام دفعة",
+            category = ReadyTemplateCategory.PAYMENTS,
+            body = "مرحباً {name}، تم استلام مبلغ {amount} بتاريخ {date}.",
+            requiredVars = listOf("name", "amount", "date"),
+            channel = "sms",
+            isActive = true
+        ),
+        ReadyMessageTemplate(
+            id = "db_payment_success",
+            name = "إشعار نجاح عملية دفع",
+            category = ReadyTemplateCategory.PAYMENTS,
+            body = "شكراً {name}، نجحت عملية الدفع.",
+            requiredVars = listOf("name"),
+            channel = "sms",
+            isActive = true
+        ),
+        ReadyMessageTemplate(
+            id = "db_reward_points",
+            name = "إشعار نقاط دعوة",
+            category = ReadyTemplateCategory.REWARDS,
+            body = "مبروك {name}، حصلت على {points} نقطة.",
+            requiredVars = listOf("name", "points"),
+            channel = "sms",
+            isActive = true
+        ),
+        ReadyMessageTemplate(
+            id = "db_push_only_notice",
+            name = "إشعار داخل التطبيق فقط",
+            category = ReadyTemplateCategory.GENERAL,
+            body = "تنبيه خاص بالتطبيق فقط.",
+            channel = "push",
+            isActive = true
+        )
+    )
 
     @Test
     fun filterTemplates_filtersByCategoryAndArabicSearchQuery() {
-        val subscriptions = ReadyMessageCatalog.filterTemplates(ReadyTemplateCategory.SUBSCRIPTIONS, "")
-        assertEquals(4, subscriptions.size)
+        val source = sampleDbTemplates()
+        val subscriptions = ReadyMessageCatalog.filterTemplates(ReadyTemplateCategory.SUBSCRIPTIONS, "", source)
+        assertEquals(1, subscriptions.size)
 
-        val paymentSearch = ReadyMessageCatalog.filterTemplates(ReadyTemplateCategory.ALL, "دفع")
-        assertTrue(paymentSearch.any { it.id == "payment_received" })
-        assertTrue(paymentSearch.any { it.id == "payment_success" })
+        val paymentSearch = ReadyMessageCatalog.filterTemplates(ReadyTemplateCategory.ALL, "دفع", source)
+        assertTrue(paymentSearch.any { it.id == "db_payment_received" })
+        assertTrue(paymentSearch.any { it.id == "db_payment_success" })
 
-        val rewardsInGeneral = ReadyMessageCatalog.filterTemplates(ReadyTemplateCategory.GENERAL, "نقاط دعوة")
+        val rewardsInGeneral = ReadyMessageCatalog.filterTemplates(ReadyTemplateCategory.GENERAL, "نقاط دعوة", source)
         assertTrue(rewardsInGeneral.isEmpty())
     }
 
     @Test
-    fun renderTemplate_substitutesVariablesWithoutMutatingStaticCatalog() {
-        val template = ReadyMessageCatalog.findById("subscription_activated")!!
+    fun renderTemplate_substitutesVariablesWithoutMutatingSourceTemplate() {
+        val source = sampleDbTemplates()
+        val template = ReadyMessageCatalog.findById("db_subscription_activated", source)!!
         val originalBody = template.body
 
         val rendered = ReadyMessageCatalog.renderTemplate(
@@ -145,8 +170,7 @@ class ReadyMessagesRobolectricTest {
         assertTrue(rendered.contains("2026-12-31"))
         assertTrue(ReadyMessageCatalog.findUnfilledPlaceholders(rendered).isEmpty())
 
-        // Original static catalog template remains completely unchanged.
-        assertEquals(originalBody, ReadyMessageCatalog.findById("subscription_activated")!!.body)
+        assertEquals(originalBody, ReadyMessageCatalog.findById("db_subscription_activated", source)!!.body)
         assertTrue(originalBody.contains("{name}"))
     }
 
@@ -161,6 +185,8 @@ class ReadyMessagesRobolectricTest {
 
     @Test
     fun singleRecipientState_validatesSubscriberAndManualPhoneNumbers() {
+        val smsTemplate = sampleDbTemplates().first { it.isSmsAllowed }
+        val pushTemplate = sampleDbTemplates().first { !it.isSmsAllowed }
         val subscriber = SubscriberInfo(
             id = "sub-1",
             name = "خالد سالم",
@@ -176,6 +202,7 @@ class ReadyMessagesRobolectricTest {
         )
 
         val unfilledSubState = ReadyMessagesUiState(
+            selectedTemplate = smsTemplate,
             recipientMode = ReadyRecipientMode.SUBSCRIBER,
             selectedSubscriber = subscriber,
             hasSendSmsPermission = true
@@ -184,12 +211,18 @@ class ReadyMessagesRobolectricTest {
         assertFalse(unfilledSubState.canInitiateSend)
 
         val validSubState = unfilledSubState.copy(
-            editableMessageText = "مرحباً خالد سالم، أهلاً بك في حساب العامل الذكي!"
+            editableMessageText = "مرحباً خالد سالم، تم تفعيل اشتراكك!"
         )
         assertTrue(validSubState.hasValidSingleRecipient)
         assertTrue(validSubState.canInitiateSend)
 
+        // Missing DB template must block send (fail-closed)
+        assertFalse(validSubState.copy(selectedTemplate = null).canInitiateSend)
+        // Non-SMS channel template must block send
+        assertFalse(validSubState.copy(selectedTemplate = pushTemplate).canInitiateSend)
+
         val invalidEmailState = ReadyMessagesUiState(
+            selectedTemplate = smsTemplate,
             recipientMode = ReadyRecipientMode.MANUAL,
             manualPhoneInput = "user@example.com",
             hasSendSmsPermission = true
@@ -198,6 +231,7 @@ class ReadyMessagesRobolectricTest {
         assertFalse(invalidEmailState.canInitiateSend)
 
         val validArabicDigitsState = ReadyMessagesUiState(
+            selectedTemplate = smsTemplate,
             recipientMode = ReadyRecipientMode.MANUAL,
             manualPhoneInput = "٠٧٧١٢٣٤٥٦٧",
             hasSendSmsPermission = true
@@ -731,6 +765,7 @@ class ReadyMessagesRobolectricTest {
         // User removed {name}, {plan}, {date} directly from the message body.
         val editedBody = "مرحباً، تم تفعيل اشتراكك بنجاح. شكراً لتعاملك معنا."
         val state = ReadyMessagesUiState(
+            selectedTemplate = sampleDbTemplates().first { it.isSmsAllowed },
             recipientMode = ReadyRecipientMode.SUBSCRIBER,
             selectedSubscriber = subscriber,
             hasSendSmsPermission = true,
@@ -791,7 +826,24 @@ class ReadyMessagesRobolectricTest {
         org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.SEND_SMS)
 
         val vm = ReadyMessagesViewModel(app)
-        val paymentTemplate = ReadyMessageCatalog.findById("payment_received")!!
+        // Without a loaded DB template, send confirmation must fail closed.
+        vm.setRecipientMode(ReadyRecipientMode.MANUAL)
+        vm.setManualPhoneInput("0771234567")
+        vm.requestSendConfirmation()
+        assertFalse(vm.uiState.value.showConfirmDialog)
+        assertTrue(vm.uiState.value.validationError != null)
+
+        // Non-SMS channel template must also be blocked in both requestSendConfirmation and confirmAndSend.
+        val pushTemplate = sampleDbTemplates().first { it.id == "db_push_only_notice" }
+        vm.selectTemplate(pushTemplate)
+        vm.requestSendConfirmation()
+        assertFalse(vm.uiState.value.showConfirmDialog)
+        assertTrue(vm.uiState.value.validationError!!.contains("SMS"))
+        vm.confirmAndSend()
+        assertFalse(vm.uiState.value.isSending)
+        assertTrue(vm.uiState.value.validationError!!.contains("SMS"))
+
+        val paymentTemplate = ReadyMessageCatalog.findById("db_payment_received", sampleDbTemplates())!!
         vm.selectTemplate(paymentTemplate)
         vm.setRecipientMode(ReadyRecipientMode.MANUAL)
         vm.setManualPhoneInput("0771234567")

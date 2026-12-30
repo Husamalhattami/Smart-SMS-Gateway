@@ -117,6 +117,7 @@ fun ReadyMessagesScreen(
     onDismissConfirmDialog: () -> Unit,
     onConfirmSend: () -> Unit,
     onDismissStatusBanner: () -> Unit,
+    onRefreshTemplates: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -139,7 +140,9 @@ fun ReadyMessagesScreen(
             item {
                 ReadyMessagesHeaderCard(
                     simLabel = state.selectedSimLabel,
-                    templateCount = ReadyMessageCatalog.templates.size,
+                    templateCount = state.allTemplates.size,
+                    isLoading = state.isLoadingTemplates,
+                    onRefresh = onRefreshTemplates,
                     cardColor = cardColor,
                     innerColor = innerColor,
                     borderColor = borderColor
@@ -256,7 +259,7 @@ fun ReadyMessagesScreen(
                                 modifier = Modifier.size(12.dp)
                             )
                             Text(
-                                text = "ثابتة للقراءة فقط",
+                                text = "معتمدة من Supabase (للقراءة فقط)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -265,7 +268,96 @@ fun ReadyMessagesScreen(
                 }
             }
 
-            if (state.templates.isEmpty()) {
+            if (state.isLoadingTemplates) {
+                item {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("templates_loading_banner"),
+                        color = cardColor,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, borderColor)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(18.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.5.dp,
+                                color = GatewayPurpleBright
+                            )
+                            Text(
+                                text = "جاري تحميل القوالب المعتمدة من Supabase…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            } else if (state.templatesError != null) {
+                item {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("templates_error_banner"),
+                        color = GatewayCoral.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, GatewayCoral.copy(alpha = 0.5f))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = GatewayCoral,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "تعذر تحميل القوالب المعتمدة",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = GatewayCoral
+                                    )
+                                    Text(
+                                        text = state.templatesError,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "تم إيقاف الإرسال احترازياً ولن يتم استخدام أي قوالب محلية بديلة.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onRefreshTemplates,
+                                modifier = Modifier.testTag("retry_templates_button"),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, GatewayCoral.copy(alpha = 0.6f))
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = null,
+                                    tint = GatewayCoral,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("إعادة المحاولة", color = GatewayCoral, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            } else if (state.templates.isEmpty()) {
                 item {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
@@ -301,7 +393,7 @@ fun ReadyMessagesScreen(
                 items(state.templates, key = { it.id }) { template ->
                     TemplateCatalogCard(
                         template = template,
-                        selected = state.selectedTemplate.id == template.id,
+                        selected = state.selectedTemplate?.id == template.id,
                         cardColor = cardColor,
                         borderColor = borderColor,
                         onClick = { onTemplateSelected(template) }
@@ -464,6 +556,8 @@ fun ReadyMessagesScreen(
 private fun ReadyMessagesHeaderCard(
     simLabel: String,
     templateCount: Int,
+    isLoading: Boolean,
+    onRefresh: () -> Unit,
     cardColor: Color,
     innerColor: Color,
     borderColor: Color
@@ -510,9 +604,32 @@ private fun ReadyMessagesHeaderCard(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "$templateCount قالباً عربياً جاهزاً لإرسال فردي سريع",
+                            text = if (isLoading) {
+                                "جاري جلب القوالب من قاعدة البيانات…"
+                            } else {
+                                "$templateCount قالباً معتمداً من قاعدة البيانات"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onRefresh,
+                    enabled = !isLoading,
+                    modifier = Modifier.testTag("refresh_templates_button")
+                ) {
+                    if (isLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = GatewayPurpleBright
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "تحديث القوالب من قاعدة البيانات",
+                            tint = GatewayPurpleBright
                         )
                     }
                 }
@@ -656,6 +773,46 @@ private fun TemplateCatalogCard(
                     color = GatewayTeal
                 )
             }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Text(
+                        text = template.id,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFamily
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                val channelColor = if (template.isSmsAllowed) GatewayTeal else GatewayCoral
+                val channelLabel = if (template.isSmsAllowed) {
+                    "القناة: ${template.channel.ifBlank { "SMS" }}"
+                } else {
+                    "غير مخصص لـ SMS (${template.channel.ifBlank { "غير محددة" }})"
+                }
+                Surface(
+                    color = channelColor.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, channelColor.copy(alpha = 0.4f))
+                ) {
+                    Text(
+                        text = channelLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = channelColor,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
     }
 }
@@ -671,6 +828,39 @@ private fun TemplateEditorCard(
     onResetMessageText: () -> Unit
 ) {
     val template = state.selectedTemplate
+    if (template == null) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = cardColor,
+            shape = RoundedCornerShape(18.dp),
+            border = BorderStroke(1.dp, borderColor)
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Description,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(28.dp)
+                )
+                Text(
+                    text = if (state.isLoadingTemplates) {
+                        "بانتظار تحميل القوالب من قاعدة البيانات…"
+                    } else if (state.templatesError != null) {
+                        "لا يوجد قالب متاح حالياً بسبب تعذر الاتصال بقاعدة البيانات"
+                    } else {
+                        "اختر قالباً معتمداً من القائمة أعلاه لمعاينته وتعبئة متغيراته"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        return
+    }
     val badgeColor = categoryAccentColor(template.category)
 
     Surface(
@@ -695,7 +885,7 @@ private fun TemplateEditorCard(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = template.name,
+                        text = "${template.name} (${template.id})",
                         style = MaterialTheme.typography.bodySmall,
                         color = badgeColor,
                         fontWeight = FontWeight.SemiBold
@@ -713,6 +903,35 @@ private fun TemplateEditorCard(
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("استعادة", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+
+            if (!template.isSmsAllowed) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("channel_blocked_warning"),
+                    color = GatewayCoral.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, GatewayCoral.copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.WarningAmber,
+                            contentDescription = null,
+                            tint = GatewayCoral,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "هذا القالب مخصّص لقناة أخرى (${template.channel.ifBlank { "غير محددة" }}) ولا يُسمح بإرساله عبر SMS.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
                     }
                 }
             }
@@ -1540,7 +1759,10 @@ private fun ConfirmReadyMessageDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                ConfirmRow("القالب", state.selectedTemplate.name)
+                ConfirmRow(
+                    "القالب",
+                    state.selectedTemplate?.let { "${it.name} (${it.id})" } ?: "غير محدد"
+                )
                 ConfirmRow("المستلم", state.resolvedRecipientName.ifBlank { "مستلم محدد" })
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1599,6 +1821,8 @@ private fun ConfirmReadyMessageDialog(
             Button(
                 onClick = onConfirm,
                 enabled = !state.isSending &&
+                    state.selectedTemplate != null &&
+                    state.isSelectedTemplateSmsAllowed &&
                     state.unfilledPlaceholders.isEmpty() &&
                     com.example.util.PhoneNumberNormalizer.normalizeMessageFormatting(state.editableMessageText).isNotEmpty(),
                 modifier = Modifier.testTag("confirm_send_ready_message_button"),

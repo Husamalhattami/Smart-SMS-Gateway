@@ -810,17 +810,39 @@ class SupabaseClient(
             }
         }
         val firstErr = firstAttempt.exceptionOrNull()?.message.orEmpty()
-        val canTryMinimal = firstErr.contains("PGRST204", ignoreCase = true) ||
+        val hasMissingColCode = firstErr.contains("PGRST204", ignoreCase = true) ||
             firstErr.contains("42703", ignoreCase = true) ||
-            firstErr.contains("does not exist", ignoreCase = true) ||
-            firstErr.contains("retry_count", ignoreCase = true) ||
-            firstErr.contains("error_message", ignoreCase = true) ||
-            firstErr.contains("sent_at", ignoreCase = true) ||
-            firstErr.contains("sim_info", ignoreCase = true) ||
-            firstErr.contains("attempt_id", ignoreCase = true) ||
-            firstErr.contains("is_uncertain", ignoreCase = true)
-        if (!canTryMinimal) {
+            firstErr.contains("does not exist", ignoreCase = true)
+        val optionalCols = listOf("attempt_id", "is_uncertain", "sim_info", "retry_count", "error_message", "sent_at")
+        val offendingCols = optionalCols.filter { firstErr.contains(it, ignoreCase = true) }.toSet()
+        if (!hasMissingColCode && offendingCols.isEmpty()) {
             return@withContext Result.failure(firstAttempt.exceptionOrNull()!!)
+        }
+        val reducedPayload = if (offendingCols.isNotEmpty()) {
+            fullPayload.filterKeys { it !in offendingCols }
+        } else {
+            // Unknown missing optional column: preserve core status + sent_at + error_message first
+            fullPayload.filterKeys { it == config.statusColumn || it == "sent_at" || it == "error_message" || it == "retry_count" }
+        }
+        if (reducedPayload.size > 1) {
+            val reducedAttempt = patchRow(
+                config = config,
+                apiKey = apiKey,
+                remoteId = remoteId,
+                onlyWhenPending = false,
+                payload = reducedPayload
+            )
+            if (reducedAttempt.isSuccess) {
+                return@withContext if (reducedAttempt.getOrDefault(false)) {
+                    Result.success(Unit)
+                } else {
+                    Result.failure(
+                        IllegalStateException(
+                            "لم يتم تحديث حالة الطلب ($remoteId) في «${config.tableName}» (أعاد Supabase 0 صفوف): تحقق من صلاحية UPDATE في سياسة RLS أو مطابقة المعرّف."
+                        )
+                    )
+                }
+            }
         }
         val minimalAttempt = patchRow(
             config = config,

@@ -1,5 +1,7 @@
 package com.example.data.templates
 
+import com.example.data.remote.MessageTemplatesClient
+
 enum class ReadyTemplateCategory(val labelArabic: String) {
     ALL("الكل"),
     WELCOME("الترحيب والحساب"),
@@ -20,16 +22,42 @@ data class ReadyMessageTemplate(
     val name: String,
     val category: ReadyTemplateCategory,
     val body: String,
-    val description: String = ""
+    val description: String = "",
+    val requiredVars: List<String> = emptyList(),
+    val optionalVars: List<String> = emptyList(),
+    val channel: String = "sms",
+    val isActive: Boolean = true
 ) {
-    val placeholders: List<String> = ReadyMessageCatalog.extractPlaceholders(body)
+    val isSmsAllowed: Boolean
+        get() = MessageTemplatesClient.isSmsChannel(channel)
+
+    val placeholders: List<String> =
+        (requiredVars + ReadyMessageCatalog.extractPlaceholders(body) + optionalVars)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
 }
 
+/**
+ * Utility helper for template variable extraction, rendering, filtering, and SMS segmentation.
+ * All hardcoded local Arabic message templates have been intentionally removed so Supabase
+ * public.message_templates is the sole approved source of message texts.
+ */
 object ReadyMessageCatalog {
 
     private val placeholderRegex = Regex("\\{([a-zA-Z0-9_]+)\\}")
 
     val variableDefinitions: Map<String, ReadyTemplateVariable> = mapOf(
+        "code" to ReadyTemplateVariable(
+            key = "code",
+            labelArabic = "رمز التحقق",
+            hintArabic = "مثال: 482910"
+        ),
+        "otp_code" to ReadyTemplateVariable(
+            key = "otp_code",
+            labelArabic = "رمز التحقق",
+            hintArabic = "مثال: 482910"
+        ),
         "name" to ReadyTemplateVariable(
             key = "name",
             labelArabic = "اسم المستلم",
@@ -50,99 +78,45 @@ object ReadyMessageCatalog {
             labelArabic = "التاريخ",
             hintArabic = "مثال: 2026-12-31"
         ),
+        "end_date" to ReadyTemplateVariable(
+            key = "end_date",
+            labelArabic = "تاريخ الانتهاء",
+            hintArabic = "مثال: 2026-12-31"
+        ),
+        "days" to ReadyTemplateVariable(
+            key = "days",
+            labelArabic = "الأيام المتبقية",
+            hintArabic = "مثال: 3"
+        ),
         "points" to ReadyTemplateVariable(
             key = "points",
             labelArabic = "عدد النقاط / قيمة المكافأة",
             hintArabic = "مثال: 250 نقطة"
+        ),
+        "reward_type" to ReadyTemplateVariable(
+            key = "reward_type",
+            labelArabic = "نوع المكافأة",
+            hintArabic = "مثال: نقاط إحالة"
+        ),
+        "reward_value" to ReadyTemplateVariable(
+            key = "reward_value",
+            labelArabic = "قيمة المكافأة",
+            hintArabic = "مثال: 100 نقطة"
+        ),
+        "reason" to ReadyTemplateVariable(
+            key = "reason",
+            labelArabic = "السبب",
+            hintArabic = "مثال: دعوة صديق"
+        ),
+        "details" to ReadyTemplateVariable(
+            key = "details",
+            labelArabic = "التفاصيل",
+            hintArabic = "تفاصيل إضافية"
         )
     )
 
-    val templates: List<ReadyMessageTemplate> = listOf(
-        ReadyMessageTemplate(
-            id = "welcome_new_user",
-            name = "رسالة ترحيب بمستخدم جديد",
-            category = ReadyTemplateCategory.WELCOME,
-            description = "للترحيب بالمستخدم فور انضمامه إلى التطبيق",
-            body = "مرحباً {name}، أهلاً بك في حساب العامل الذكي! يسعدنا انضمامك إلينا ونتمنى لك تجربة مميزة وموفقة."
-        ),
-        ReadyMessageTemplate(
-            id = "account_registration_confirm",
-            name = "تأكيد تسجيل حساب",
-            category = ReadyTemplateCategory.WELCOME,
-            description = "تأكيد إتمام إنشاء الحساب بنجاح",
-            body = "مرحباً {name}، تم تأكيد تسجيل حسابك بنجاح بتاريخ {date}. يمكنك الآن تسجيل الدخول والاستفادة من جميع خدماتنا."
-        ),
-        ReadyMessageTemplate(
-            id = "subscription_activated",
-            name = "إشعار تفعيل الاشتراك",
-            category = ReadyTemplateCategory.SUBSCRIPTIONS,
-            description = "عند تفعيل باقة اشتراك جديدة للمستخدم",
-            body = "مرحباً {name}، تم تفعيل اشتراكك في باقة ({plan}) بنجاح، ويسري الاشتراك حتى تاريخ {date}. شكراً لثقتك بنا."
-        ),
-        ReadyMessageTemplate(
-            id = "subscription_renewed",
-            name = "إشعار تجديد الاشتراك",
-            category = ReadyTemplateCategory.SUBSCRIPTIONS,
-            description = "تأكيد تجديد الباقة لفترة جديدة",
-            body = "عزيزي {name}، تم تجديد اشتراكك في باقة ({plan}) بنجاح حتى تاريخ {date}. نتمنى لك استمرارية موفقة معنا."
-        ),
-        ReadyMessageTemplate(
-            id = "subscription_expiring_soon",
-            name = "تنبيه قرب انتهاء الاشتراك",
-            category = ReadyTemplateCategory.SUBSCRIPTIONS,
-            description = "تذكير المستخدم قبل انتهاء اشتراكه",
-            body = "تنبيه: عزيزي {name}، سينتهي اشتراكك في باقة ({plan}) بتاريخ {date}. يرجى التجديد لتفادي توقف الخدمة."
-        ),
-        ReadyMessageTemplate(
-            id = "subscription_expired",
-            name = "إشعار انتهاء الاشتراك",
-            category = ReadyTemplateCategory.SUBSCRIPTIONS,
-            description = "إبلاغ المستخدم بانتهاء صلاحية اشتراكه",
-            body = "مرحباً {name}، نود إبلاغك بأن اشتراكك في باقة ({plan}) قد انتهى بتاريخ {date}. يمكنك التجديد في أي وقت لاستعادة الخدمة."
-        ),
-        ReadyMessageTemplate(
-            id = "payment_received",
-            name = "إشعار استلام دفعة",
-            category = ReadyTemplateCategory.PAYMENTS,
-            description = "تأكيد استلام مبلغ مالي من المستخدم",
-            body = "مرحباً {name}، تم استلام دفعتك المالية بمبلغ {amount} بتاريخ {date}. يجري حالياً استكمال معالجة الطلب، وشكراً لك."
-        ),
-        ReadyMessageTemplate(
-            id = "payment_success",
-            name = "إشعار نجاح عملية دفع",
-            category = ReadyTemplateCategory.PAYMENTS,
-            description = "تأكيد اكتمال عملية الدفع وتحديث الاشتراك",
-            body = "عزيزي {name}، تمت عملية الدفع بمبلغ {amount} بنجاح بتاريخ {date} لباقة ({plan}). شكراً لتعاملك معنا."
-        ),
-        ReadyMessageTemplate(
-            id = "reward_granted",
-            name = "إشعار منح مكافأة",
-            category = ReadyTemplateCategory.REWARDS,
-            description = "إبلاغ المستخدم بحصوله على مكافأة",
-            body = "مبروك {name}! تم منحك مكافأة بقيمة {points} بتاريخ {date}. شكراً لجهودك وتفاعلك المستمر معنا."
-        ),
-        ReadyMessageTemplate(
-            id = "referral_points_received",
-            name = "إشعار استلام نقاط دعوة",
-            category = ReadyTemplateCategory.REWARDS,
-            description = "إشعار إضافة نقاط دعوة وإحالة إلى الرصيد",
-            body = "مرحباً {name}، تهانينا! تم إضافة {points} إلى رصيدك كمكافأة دعوة صديق بنجاح. استمر في المشاركة لكسب المزيد."
-        ),
-        ReadyMessageTemplate(
-            id = "thank_you_user",
-            name = "رسالة شكر للمستخدم",
-            category = ReadyTemplateCategory.GENERAL,
-            description = "رسالة شكر وتقدير شخصية للمستخدم",
-            body = "عزيزي {name}، نشكرك جزيل الشكر على ثقتك وتعاملك المستمر مع حساب العامل الذكي. وجودك معنا يسعدنا دائماً."
-        ),
-        ReadyMessageTemplate(
-            id = "general_admin_notice",
-            name = "رسالة إدارية عامة",
-            category = ReadyTemplateCategory.GENERAL,
-            description = "تنويه أو رسالة إدارية مرنة للمستخدم",
-            body = "تنويه إداري: مرحباً {name}، نود إشعارك بتحديث مهم صادر بتاريخ {date}. يرجى مراجعة التطبيق أو التواصل مع الدعم عند الحاجة."
-        )
-    )
+    // No local templates are bundled. All templates MUST be loaded from Supabase public.message_templates.
+    val templates: List<ReadyMessageTemplate> = emptyList()
 
     fun extractPlaceholders(body: String): List<String> {
         return placeholderRegex.findAll(body)
@@ -173,21 +147,24 @@ object ReadyMessageCatalog {
 
     fun filterTemplates(
         category: ReadyTemplateCategory,
-        query: String
+        query: String,
+        source: List<ReadyMessageTemplate> = templates
     ): List<ReadyMessageTemplate> {
         val cleanQuery = query.trim().lowercase()
-        return templates.filter { template ->
+        return source.filter { template ->
             val matchesCategory = category == ReadyTemplateCategory.ALL || template.category == category
             if (!matchesCategory) return@filter false
             if (cleanQuery.isEmpty()) return@filter true
             template.name.lowercase().contains(cleanQuery) ||
+                template.id.lowercase().contains(cleanQuery) ||
                 template.category.labelArabic.lowercase().contains(cleanQuery) ||
                 template.description.lowercase().contains(cleanQuery) ||
                 template.body.lowercase().contains(cleanQuery)
         }
     }
 
-    fun findById(id: String): ReadyMessageTemplate? = templates.firstOrNull { it.id == id }
+    fun findById(id: String, source: List<ReadyMessageTemplate> = templates): ReadyMessageTemplate? =
+        source.firstOrNull { it.id == id }
 
     fun estimateSmsSegments(text: String): Int {
         if (text.isEmpty()) return 0

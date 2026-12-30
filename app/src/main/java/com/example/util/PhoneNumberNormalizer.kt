@@ -151,15 +151,14 @@ object PhoneNumberNormalizer {
             } else {
                 customMessage
             }
-        } else {
-            val effectiveTemplate = template.ifBlank {
-                "رمز التحقق الخاص بك في تطبيق حساب العامل الذكي هو: {code}"
-            }
-            if (effectiveTemplate.contains("{code}")) {
-                effectiveTemplate.replace("{code}", otpCode)
+        } else if (template.isNotBlank()) {
+            if (template.contains("{code}")) {
+                template.replace("{code}", otpCode)
             } else {
-                "$effectiveTemplate: $otpCode"
+                "$template: $otpCode"
             }
+        } else {
+            return ""
         }
         return normalizeMessageFormatting(raw)
     }
@@ -172,33 +171,13 @@ object PhoneNumberNormalizer {
         rewardDetails: String?,
         customMessage: String? = null
     ): String {
-        val cleanName = sanitizeField(recipientName, 40)
-        val cleanType = sanitizeField(rewardType, 40)
-        val cleanValue = sanitizeField(rewardValue, 32)
-        val cleanReason = sanitizeField(rewardReason, 80)
-        val cleanDetails = sanitizeField(rewardDetails, 120)
-        val cleanCustom = sanitizeField(customMessage, 320, preserveNewlines = true)
-
-        if (cleanType.isBlank() && cleanValue.isBlank() && cleanCustom.isNotBlank()) {
-            val header = if (cleanCustom.contains("حساب العامل الذكي")) "" else "تطبيق حساب العامل الذكي\n"
-            return normalizeMessageFormatting("$header$cleanCustom")
-        }
-
-        val rewardLabel = listOfNotNull(
-            cleanType.takeIf { it.isNotBlank() },
-            cleanValue.takeIf { it.isNotBlank() }
-        ).joinToString(" - ").ifBlank { "مكافأة" }
-
-        return normalizeMessageFormatting(
-            buildList {
-                add("حساب العامل الذكي")
-                if (cleanName.isNotBlank()) add("عزيزي $cleanName، تم منحك مكافأة: $rewardLabel")
-                else add("تم منحك مكافأة: $rewardLabel")
-                if (cleanReason.isNotBlank()) add("السبب: $cleanReason")
-                if (cleanDetails.isNotBlank()) add("التفاصيل: $cleanDetails")
-                else if (cleanCustom.isNotBlank()) add(cleanCustom)
-            }.joinToString("\n")
-        )
+        val cleanCustom = customMessage
+            ?.replace("\r\n", "\n")
+            ?.replace("\r", "\n")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return ""
+        return normalizeMessageFormatting(cleanCustom)
     }
 
     fun sanitizeField(raw: String?, maxLen: Int, preserveNewlines: Boolean = false): String {

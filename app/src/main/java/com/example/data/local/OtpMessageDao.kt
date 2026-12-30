@@ -113,6 +113,17 @@ interface OtpMessageDao {
     @Query(
         """
         SELECT * FROM otp_messages 
+        WHERE status = 'PENDING'
+          AND remoteId IS NOT NULL
+          AND messageType = 'OTP'
+          AND createdAt < :olderThan
+        """
+    )
+    suspend fun getStalePendingRemoteOtpMessages(olderThan: Long): List<OtpMessageEntity>
+
+    @Query(
+        """
+        SELECT * FROM otp_messages 
         WHERE remoteId IS NOT NULL 
           AND syncedToSupabase = 0 
           AND status IN ('SENT', 'FAILED', 'RETRY_WAIT')

@@ -497,7 +497,8 @@ fun OtpGatewayRootScreen(
                             onRequestSend = readyMessagesViewModel::requestSendConfirmation,
                             onDismissConfirmDialog = readyMessagesViewModel::dismissSendConfirmation,
                             onConfirmSend = readyMessagesViewModel::confirmAndSend,
-                            onDismissStatusBanner = readyMessagesViewModel::dismissStatusBanner
+                            onDismissStatusBanner = readyMessagesViewModel::dismissStatusBanner,
+                            onRefreshTemplates = readyMessagesViewModel::refreshTemplatesFromSupabase
                         )
 
                         AppTab.LOGS -> LogsScreen(

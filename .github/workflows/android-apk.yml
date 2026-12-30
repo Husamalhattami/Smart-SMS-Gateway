@@ -66,13 +66,7 @@ jobs:
           fi
 
       - name: Run OTP & Gateway Unit Tests
-        run: |
-          ./gradlew :app:testDebugUnitTest \
-            --tests "com.example.PhoneNumberNormalizerTest" \
-            --tests "com.example.OtpGatewayEngineRobolectricTest" \
-            --tests "com.example.SubscribersAndCampaignsRobolectricTest" \
-            --tests "com.example.RewardGatewayRobolectricTest" \
-            --tests "com.example.RewardSmsRequestsQueueRobolectricTest"
+        run: ./gradlew :app:testDebugUnitTest
 
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug

@@ -513,7 +513,11 @@ fun SettingsScreen(
                             PhoneNumberNormalizer.buildMessageBody(smsTemplate, "482910")
                         }
                         Text(
-                            text = "معاينة: «$previewText» (${previewText.length} حرف — حد الرسالة العربية الواحدة 70 حرفاً)",
+                            text = if (previewText.isBlank()) {
+                                "لا يوجد نص محلي محفوظ — تُرسل رسائل OTP كما تصل من قاعدة البيانات (public.message_templates) فقط."
+                            } else {
+                                "معاينة: «$previewText» (${previewText.length} حرف — حد الرسالة العربية الواحدة 70 حرفاً)"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

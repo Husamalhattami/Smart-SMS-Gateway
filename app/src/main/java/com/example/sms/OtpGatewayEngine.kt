@@ -36,6 +36,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class CycleSummary(
     val fetchedCount: Int = 0,
@@ -59,6 +60,11 @@ data class CampaignDispatchSummary(
     val usedCrossDeviceLock: Boolean = false
 )
 
+private class MultiPartAttemptState(val totalParts: Int) {
+    val succeededParts: MutableSet<Int> = mutableSetOf()
+    val failedParts: MutableSet<Int> = mutableSetOf()
+}
+
 class OtpGatewayEngine(
     private val dao: OtpMessageDao,
     private val preferences: GatewayPreferences,
@@ -74,9 +80,30 @@ class OtpGatewayEngine(
     private val batchPaceDelayMs: Long = 350L
 ) {
     private val cycleMutex = Mutex()
+    private val sentPartTrackers = ConcurrentHashMap<String, MultiPartAttemptState>()
+    private val deliveredPartTrackers = ConcurrentHashMap<String, MultiPartAttemptState>()
 
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
+
+    /**
+     * Safe recovery executed on service start/restart even if polling is paused:
+     * recovers stale SENDING (>30s) and expired claimed PENDING OTP rows without auto-resending,
+     * then syncs all unsynced outcomes (SENT/FAILED/RETRY_WAIT) back to Supabase.
+     */
+    suspend fun recoverAndSyncOnStartup() = cycleMutex.withLock {
+        val now = clock()
+        recoverStaleSending(now)
+        val config = preferences.configFlow.first()
+        val apiKey = secretStorage.getSupabaseApiKey()
+        val readiness = readinessProvider.check()
+        if (readiness.isOnline && config.supabaseUrl.isNotBlank() && apiKey.isNotBlank()) {
+            val gatewayToken = secretStorage.getGatewayFunctionToken()
+            val rewardToken = secretStorage.getRewardGatewayToken()
+            val deviceId = preferences.getOrCreateDeviceId()
+            syncUnsyncedStatusesWithError(config, apiKey, gatewayToken, rewardToken, deviceId)
+        }
+    }
 
     suspend fun runCycle(): CycleSummary = cycleMutex.withLock {
         _isSyncing.value = true
@@ -114,9 +141,18 @@ class OtpGatewayEngine(
                 syncedBack = syncResult.first
                 val otpSyncError: String? = syncResult.second
 
-                // 3. Pull pending OTP requests from otp_requests and dispatch EACH immediately
+                // 3. Pull pending OTP requests from otp_requests and dispatch EACH immediately.
+                // Never claim OTP rows into 'processing' if SEND_SMS permission or SIM readiness is missing,
+                // so requests remain safely in 'pending' instead of getting stranded without sending.
                 if (config.supabaseUrl.isBlank() || apiKey.isBlank()) {
                     fetchError = "إعدادات اتصال Supabase (الرابط أو مفتاح anon) غير مكتملة"
+                    preferences.recordSyncResult(now, fetchError)
+                } else if (!smsDispatcher.hasSendSmsPermission()) {
+                    fetchError = "تم إيقاف سحب طلبات OTP مؤقتاً: صلاحية إرسال الرسائل (SEND_SMS) غير ممنوحة"
+                    preferences.recordSyncResult(now, fetchError)
+                } else if (!readiness.canDispatchSms) {
+                    fetchError = readiness.smsUnavailableReasonArabic
+                        ?: "تم إيقاف سحب طلبات OTP مؤقتاً: الهاتف أو شريحة SIM غير جاهزة للإرسال حالياً"
                     preferences.recordSyncResult(now, fetchError)
                 } else {
                     val remoteResult = supabaseClient.fetchPendingRequestsWithMeta(
@@ -661,15 +697,7 @@ class OtpGatewayEngine(
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
         val messageBody = if (isReward) {
-            val built = rawOriginalMessage ?: PhoneNumberNormalizer.buildRewardMessageBody(
-                recipientName = req.recipientName,
-                rewardType = req.rewardType,
-                rewardValue = req.rewardValue,
-                rewardReason = req.rewardReason,
-                rewardDetails = req.rewardDetails,
-                customMessage = req.customMessage
-            )
-            if (built.isBlank()) {
+            if (rawOriginalMessage.isNullOrBlank()) {
                 dao.insertIfAbsent(
                     OtpMessageEntity(
                         id = "remote-${req.remoteId}",
@@ -678,10 +706,10 @@ class OtpGatewayEngine(
                         phoneRaw = req.phoneRaw,
                         phoneNormalized = req.phoneRaw,
                         otpCode = "-",
-                        messageBody = "",
+                        messageBody = EMPTY_REWARD_BODY_FALLBACK,
                         status = OtpStatus.FAILED,
                         maxRetries = config.maxRetries,
-                        lastError = "بيانات رسالة المكافأة فارغة في قاعدة البيانات",
+                        lastError = "نص رسالة المكافأة مفقود في قاعدة البيانات — أُلغي الإرسال لمنع استخدام قالب محلي غير معتمد.",
                         syncedToSupabase = false,
                         createdAt = now,
                         updatedAt = now,
@@ -691,7 +719,7 @@ class OtpGatewayEngine(
                 )
                 return null
             }
-            built
+            rawOriginalMessage
         } else {
             if (req.otpCode.isBlank()) {
                 dao.insertIfAbsent(
@@ -714,21 +742,33 @@ class OtpGatewayEngine(
                 )
                 return null
             }
-            // Send exact received text from public.otp_requests (rendered from public.message_templates) verbatim
-            // without rephrasing or adding app headers; only substitute literal {code} if upstream left a placeholder.
-            if (rawOriginalMessage != null) {
-                if (rawOriginalMessage.contains("{code}")) {
-                    rawOriginalMessage.replace("{code}", req.otpCode)
-                } else {
-                    rawOriginalMessage
-                }
-            } else {
-                // Backward-compatible fallback for legacy rows that arrive without a message body
-                PhoneNumberNormalizer.buildMessageBody(
-                    template = config.smsTemplate,
-                    otpCode = req.otpCode,
-                    customMessage = null
+            // Fail-closed: require final message text rendered from Supabase public.message_templates.
+            // Never fall back to hardcoded local OTP templates.
+            if (rawOriginalMessage.isNullOrBlank()) {
+                dao.insertIfAbsent(
+                    OtpMessageEntity(
+                        id = "remote-${req.remoteId}",
+                        remoteId = req.remoteId,
+                        sourceQueue = SmsSourceQueue.OTP_REQUESTS.name,
+                        phoneRaw = req.phoneRaw,
+                        phoneNormalized = req.phoneRaw,
+                        otpCode = req.otpCode,
+                        messageBody = "",
+                        status = OtpStatus.FAILED,
+                        maxRetries = config.maxRetries,
+                        lastError = "نص رسالة التحقق مفقود في public.otp_requests — يجب توفير النص النهائي من جدول public.message_templates دون استخدام قالب محلي بديل.",
+                        syncedToSupabase = false,
+                        createdAt = now,
+                        updatedAt = now,
+                        messageType = SmsMessageType.OTP.name
+                    )
                 )
+                return null
+            }
+            if (rawOriginalMessage.contains("{code}")) {
+                rawOriginalMessage.replace("{code}", req.otpCode)
+            } else {
+                rawOriginalMessage
             }
         }
 
@@ -877,14 +917,7 @@ class OtpGatewayEngine(
             ?.replace("\r", "\n")
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
-        val builtBody = rawOriginalMessage ?: PhoneNumberNormalizer.buildRewardMessageBody(
-            recipientName = req.recipientName,
-            rewardType = req.rewardType,
-            rewardValue = req.rewardValue,
-            rewardReason = req.rewardReason,
-            rewardDetails = req.rewardDetails,
-            customMessage = req.customMessage
-        )
+        val builtBody = rawOriginalMessage.orEmpty()
         if (builtBody.isBlank()) {
             saveOrUpdate(
                 OtpMessageEntity(
@@ -900,7 +933,7 @@ class OtpGatewayEngine(
                     status = OtpStatus.FAILED,
                     retryCount = effectiveRetries,
                     maxRetries = effectiveMaxRetries,
-                    lastError = "بيانات رسالة المكافأة فارغة في reward_sms_requests",
+                    lastError = "نص رسالة المكافأة مفقود في reward_sms_requests — أُلغي الإرسال لمنع استخدام قالب محلي غير معتمد.",
                     syncedToSupabase = false,
                     createdAt = existing?.createdAt ?: now,
                     updatedAt = now,
@@ -992,23 +1025,32 @@ class OtpGatewayEngine(
         }
 
         if (!smsDispatcher.hasSendSmsPermission()) {
-            dao.update(
-                fresh.copy(
-                    lastError = "صلاحية إرسال الرسائل (SEND_SMS) غير ممنوحة",
-                    updatedAt = now
+            val reason = "صلاحية إرسال الرسائل (SEND_SMS) غير ممنوحة"
+            if (fresh.remoteId != null && fresh.messageType == SmsMessageType.OTP.name) {
+                applyFailure(fresh, reason, isPermanent = false, now = now)
+            } else {
+                dao.update(
+                    fresh.copy(
+                        lastError = reason,
+                        updatedAt = now
+                    )
                 )
-            )
+            }
             return false
         }
         if (!readiness.canDispatchSms) {
             val pauseReason = readiness.smsUnavailableReasonArabic
                 ?: "الهاتف غير جاهز للإرسال عبر الشريحة حالياً"
-            dao.update(
-                fresh.copy(
-                    lastError = pauseReason,
-                    updatedAt = now
+            if (fresh.remoteId != null && fresh.messageType == SmsMessageType.OTP.name) {
+                applyFailure(fresh, pauseReason, isPermanent = false, now = now)
+            } else {
+                dao.update(
+                    fresh.copy(
+                        lastError = pauseReason,
+                        updatedAt = now
+                    )
                 )
-            )
+            }
             return false
         }
 
@@ -1121,26 +1163,48 @@ class OtpGatewayEngine(
         errorCode: Int,
         isLastPart: Boolean,
         attemptId: String? = null,
-        requireMatchingAttemptId: Boolean = false
+        requireMatchingAttemptId: Boolean = false,
+        partIndex: Int = 0,
+        totalParts: Int = 1
     ) {
         val entity = dao.getById(messageId) ?: return
         // Strictly ignore stale or mismatched broadcasts from older dispatch attempts
         if (!isAttemptMatching(entity.attemptId, attemptId, requireMatchingAttemptId)) {
             return
         }
+        val trackerKey = entity.attemptId?.takeIf { it.isNotBlank() } ?: messageId
+        val safeTotalParts = totalParts.coerceAtLeast(1)
+        val safePartIndex = partIndex.coerceIn(0, safeTotalParts - 1)
         val now = clock()
         if (resultCode == Activity.RESULT_OK) {
-            val isSameAttemptUncertain = entity.status == OtpStatus.FAILED &&
+            val isTimeoutUncertain = entity.status == OtpStatus.FAILED &&
                 entity.isUncertainOutcome &&
                 !entity.attemptId.isNullOrBlank() &&
-                entity.attemptId == attemptId
+                entity.attemptId == attemptId &&
+                (entity.lastError?.contains("خلال المهلة") == true ||
+                    entity.lastError?.contains("انتهت مهلة") == true)
             val timedOutRetry = entity.status == OtpStatus.RETRY_WAIT &&
                 entity.lastError?.contains("انتهت مهلة") == true
-            // Do not overwrite an already-failed SMS part from the same attempt with a later part's RESULT_OK
-            if (entity.status != OtpStatus.SENDING && !timedOutRetry && !isSameAttemptUncertain) {
+            // Never overwrite an explicit carrier/part failure with a late RESULT_OK from another part
+            if (entity.status != OtpStatus.SENDING && !timedOutRetry && !isTimeoutUncertain) {
                 return
             }
-            if (!isLastPart && entity.status == OtpStatus.SENDING) {
+            if (safeTotalParts > 1) {
+                val tracker = sentPartTrackers.computeIfAbsent(trackerKey) {
+                    MultiPartAttemptState(safeTotalParts)
+                }
+                val allSucceeded = synchronized(tracker) {
+                    if (tracker.failedParts.isNotEmpty()) {
+                        return@synchronized false
+                    }
+                    tracker.succeededParts.add(safePartIndex)
+                    tracker.succeededParts.size >= tracker.totalParts
+                }
+                if (!allSucceeded) {
+                    return
+                }
+                sentPartTrackers.remove(trackerKey)
+            } else if (!isLastPart && entity.status == OtpStatus.SENDING) {
                 return
             }
             dao.update(
@@ -1157,7 +1221,20 @@ class OtpGatewayEngine(
         } else {
             // Never downgrade an already accepted/delivered SMS due to a duplicate broadcast
             if (entity.status == OtpStatus.SENT) return
-            val reason = SmsStatusReceiver.mapResultCodeToArabicError(resultCode, errorCode)
+            if (safeTotalParts > 1) {
+                val tracker = sentPartTrackers.computeIfAbsent(trackerKey) {
+                    MultiPartAttemptState(safeTotalParts)
+                }
+                synchronized(tracker) {
+                    tracker.failedParts.add(safePartIndex)
+                }
+            }
+            val partSuffix = if (safeTotalParts > 1) {
+                " [الجزء ${safePartIndex + 1} من $safeTotalParts]"
+            } else {
+                ""
+            }
+            val reason = SmsStatusReceiver.mapResultCodeToArabicError(resultCode, errorCode) + partSuffix
             val permanent = SmsStatusReceiver.isPermanentFailure(resultCode)
             val isOtp = entity.messageType == SmsMessageType.OTP.name
             val isReward = entity.sourceQueue == SmsSourceQueue.REWARD_SMS_REQUESTS.name ||
@@ -1215,11 +1292,30 @@ class OtpGatewayEngine(
         messageId: String,
         resultCode: Int,
         attemptId: String? = null,
-        requireMatchingAttemptId: Boolean = false
+        requireMatchingAttemptId: Boolean = false,
+        partIndex: Int = 0,
+        totalParts: Int = 1,
+        isLastPart: Boolean = true
     ) {
         if (resultCode != Activity.RESULT_OK) return
         val entity = dao.getById(messageId) ?: return
         if (!isAttemptMatching(entity.attemptId, attemptId, requireMatchingAttemptId)) {
+            return
+        }
+        val safeTotalParts = totalParts.coerceAtLeast(1)
+        val safePartIndex = partIndex.coerceIn(0, safeTotalParts - 1)
+        if (safeTotalParts > 1) {
+            val trackerKey = entity.attemptId?.takeIf { it.isNotBlank() } ?: messageId
+            val tracker = deliveredPartTrackers.computeIfAbsent(trackerKey) {
+                MultiPartAttemptState(safeTotalParts)
+            }
+            val allDelivered = synchronized(tracker) {
+                tracker.succeededParts.add(safePartIndex)
+                tracker.succeededParts.size >= tracker.totalParts
+            }
+            if (!allDelivered) return
+            deliveredPartTrackers.remove(trackerKey)
+        } else if (!isLastPart) {
             return
         }
         val now = clock()
@@ -1264,6 +1360,13 @@ class OtpGatewayEngine(
             template = config.smsTemplate,
             otpCode = testCode.ifBlank { "482910" }
         )
+        if (body.isBlank()) {
+            return Result.failure(
+                IllegalStateException(
+                    "لا يوجد قالب OTP محمّل أو مخصّص. يجب اعتماد قالب من جدول public.message_templates في Supabase قبل الإرسال التجريبي."
+                )
+            )
+        }
         val simLabel = simCardManager.resolveSimLabel(config.selectedSubscriptionId)
 
         val entity = OtpMessageEntity(
@@ -1354,11 +1457,18 @@ class OtpGatewayEngine(
         val staleBefore = now - SENDING_TIMEOUT_MS
         val staleList = dao.getStaleSendingMessages(staleBefore)
         for (item in staleList) {
+            val trackerKey = item.attemptId?.takeIf { it.isNotBlank() } ?: item.id
+            val tracker = sentPartTrackers.remove(trackerKey)
             if (item.messageType == SmsMessageType.OTP.name) {
+                val partialNote = if (tracker != null && tracker.succeededParts.isNotEmpty()) {
+                    " (تم تأكيد ${tracker.succeededParts.size} من أصل ${tracker.totalParts} أجزاء فقط قبل انتهاء المهلة)"
+                } else {
+                    ""
+                }
                 // Prioritize anti-duplication: never auto-retry an OTP whose outcome is uncertain
                 applyUncertainFailure(
                     entity = item,
-                    reason = "تعذر تأكيد نتيجة الإرسال خلال المهلة (30 ثانية) — تم إيقاف إعادة الإرسال التلقائي لمنع تكرار رمز التحقق. قد تكون الرسالة قد أُرسلت بالفعل عبر الشريحة.",
+                    reason = "تعذر تأكيد نتيجة الإرسال خلال المهلة (30 ثانية)$partialNote — تم إيقاف إعادة الإرسال التلقائي لمنع تكرار رمز التحقق. قد تكون الرسالة قد أُرسلت بالفعل عبر الشريحة.",
                     now = now
                 )
             } else {
@@ -1369,6 +1479,22 @@ class OtpGatewayEngine(
                     now = now
                 )
             }
+        }
+
+        // Safely expire stale claimed PENDING OTP rows (e.g., stuck after crash/missing SIM) without resending
+        val expiredBefore = now - OTP_STALE_PENDING_TIMEOUT_MS
+        val expiredPendingOtps = dao.getStalePendingRemoteOtpMessages(expiredBefore)
+        for (item in expiredPendingOtps) {
+            dao.update(
+                item.copy(
+                    status = OtpStatus.FAILED,
+                    lastError = "انتهت صلاحية انتظار طلب رمز التحقق قبل الإرسال (أكثر من 5 دقائق) — أُلغي الإرسال لمنع إرسال رمز منتهي أو مكرر.",
+                    isUncertainOutcome = false,
+                    nextRetryAt = null,
+                    updatedAt = now,
+                    syncedToSupabase = false
+                )
+            )
         }
     }
 
@@ -1530,26 +1656,17 @@ class OtpGatewayEngine(
 
     companion object {
         const val SENDING_TIMEOUT_MS = 30_000L
+        const val OTP_STALE_PENDING_TIMEOUT_MS = 5 * 60_000L
         const val OTP_DUPLICATE_WINDOW_MS = 120_000L
         const val EMPTY_REWARD_BODY_FALLBACK = "(لا يوجد نص رسالة محفوظ في قاعدة البيانات)"
 
         internal fun buildStoredRewardPreviewBody(req: RemoteRewardSmsRequest): String {
-            val rawCustom = req.customMessage
+            return req.customMessage
                 ?.replace("\r\n", "\n")
                 ?.replace("\r", "\n")
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
-            if (rawCustom != null) return rawCustom
-
-            val built = PhoneNumberNormalizer.buildRewardMessageBody(
-                recipientName = req.recipientName,
-                rewardType = req.rewardType,
-                rewardValue = req.rewardValue,
-                rewardReason = req.rewardReason,
-                rewardDetails = req.rewardDetails,
-                customMessage = req.customMessage
-            )
-            return built.ifBlank { EMPTY_REWARD_BODY_FALLBACK }
+                ?: EMPTY_REWARD_BODY_FALLBACK
         }
 
         internal fun buildRewardUnauthorizedReason(req: RemoteRewardSmsRequest): String {
