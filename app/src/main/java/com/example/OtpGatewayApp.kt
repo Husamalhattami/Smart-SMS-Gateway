@@ -60,7 +60,8 @@ class OtpGatewayApp : Application() {
             campaignDao = database.campaignDao(),
             optOutDao = database.optOutDao(),
             readinessProvider = readinessChecker,
-            rewardGatewayClient = rewardGatewayClient
+            rewardGatewayClient = rewardGatewayClient,
+            messageTemplatesClient = messageTemplatesClient
         )
         createNotificationChannel()
     }

@@ -49,6 +49,12 @@ data class CentralMessageTemplate(
     }
 }
 
+enum class SmsChannelSupport {
+    REQUIRED_SMS,
+    OPTIONAL_SMS,
+    NOT_SMS
+}
+
 class MessageTemplatesClient(
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -120,6 +126,25 @@ class MessageTemplatesClient(
                 )
             }
             list
+        }
+    }
+
+    suspend fun fetchTemplateByKey(
+        config: GatewayConfig,
+        apiKey: String,
+        templateKey: String
+    ): Result<CentralMessageTemplate> = withContext(Dispatchers.IO) {
+        val cleanKey = templateKey.trim()
+        if (cleanKey.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("مفتاح القالب (template_key) غير محدد.")
+            )
+        }
+        fetchTemplates(config, apiKey).mapCatching { list ->
+            list.firstOrNull { it.templateKey.equals(cleanKey, ignoreCase = true) }
+                ?: throw IllegalStateException(
+                    "لم يتم العثور على القالب المعتمد ($cleanKey) مفعّلاً في جدول public.message_templates."
+                )
         }
     }
 
@@ -234,21 +259,83 @@ class MessageTemplatesClient(
     companion object {
         const val TABLE_NAME = "message_templates"
 
+        private val NEGATED_SMS_PATTERNS = listOf(
+            "NO_SMS",
+            "NON_SMS",
+            "NOT_SMS",
+            "WITHOUT_SMS",
+            "DISABLE_SMS",
+            "SMS_DISABLED"
+        )
+
+        /**
+         * Classifies the DB `channel` definition accurately:
+         * - `SMS`, `IN_APP_AND_SMS`, `ALL`, `BOTH` -> REQUIRED_SMS
+         * - `IN_APP_AND_OPTIONAL_SMS` (or any SMS + OPTIONAL) -> OPTIONAL_SMS
+         * - blank, `IN_APP`, `IN_APP_ONLY`, `PUSH`, `EMAIL`, `WHATSAPP`, `NO_SMS` -> NOT_SMS
+         */
+        fun classifyChannel(channel: String?): SmsChannelSupport {
+            val normalized = channel?.trim()?.uppercase(Locale.ROOT).orEmpty()
+            if (normalized.isBlank()) return SmsChannelSupport.NOT_SMS
+
+            if (NEGATED_SMS_PATTERNS.any { normalized.contains(it) }) {
+                return SmsChannelSupport.NOT_SMS
+            }
+
+            if (normalized == "SMS" || normalized == "ALL" || normalized == "BOTH" || normalized == "IN_APP_AND_SMS") {
+                return SmsChannelSupport.REQUIRED_SMS
+            }
+            if (normalized == "IN_APP_AND_OPTIONAL_SMS") {
+                return SmsChannelSupport.OPTIONAL_SMS
+            }
+
+            val tokens = normalized.split(Regex("[^A-Z0-9]+"))
+                .filter { it.isNotEmpty() }
+            if ("SMS" !in tokens) return SmsChannelSupport.NOT_SMS
+
+            return if ("OPTIONAL" in tokens) {
+                SmsChannelSupport.OPTIONAL_SMS
+            } else {
+                SmsChannelSupport.REQUIRED_SMS
+            }
+        }
+
         /**
          * Strictly checks whether a DB template channel allows dispatch via SIM SMS.
-         * Blank, push-only, email-only, whatsapp-only, or in_app-only templates are blocked.
+         * Supports `SMS`, `IN_APP_AND_SMS`, `IN_APP_AND_OPTIONAL_SMS`, `ALL`, `BOTH`, and SMS-tokenized channels.
+         * Blocks blank, `IN_APP`-only, `PUSH`-only, `EMAIL`-only, `WHATSAPP`-only, and negated SMS channels.
          */
         fun isSmsChannel(channel: String?): Boolean {
-            val normalized = channel?.trim()?.lowercase(Locale.ROOT).orEmpty()
-            if (normalized.isBlank()) return false
-            if (normalized == "sms" || normalized == "all" || normalized == "both") return true
-            val tokens = normalized.split(",", "|", "/", ";", " ", "+")
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-            return "sms" in tokens
+            return classifyChannel(channel) != SmsChannelSupport.NOT_SMS
+        }
+
+        fun channelBadgeArabic(channel: String?): String {
+            val raw = channel?.trim().orEmpty().ifBlank { "غير محددة" }
+            return when (classifyChannel(channel)) {
+                SmsChannelSupport.REQUIRED_SMS -> {
+                    if (raw.uppercase(Locale.ROOT).contains("IN_APP")) "SMS + داخل التطبيق" else "SMS"
+                }
+                SmsChannelSupport.OPTIONAL_SMS -> "SMS اختياري + التطبيق"
+                SmsChannelSupport.NOT_SMS -> "غير مخصص لـ SMS ($raw)"
+            }
         }
 
         fun mapCategory(rawCategory: String, templateKey: String): ReadyTemplateCategory {
+            val keyUpper = templateKey.trim().uppercase(Locale.ROOT)
+            if (keyUpper in setOf("OTP_ACTIVATION", "OTP_PASSWORD_RESET", "OTP_PHONE_VERIFICATION")) {
+                return ReadyTemplateCategory.WELCOME
+            }
+            if (keyUpper in setOf(
+                    "ADMIN_GRANT_NOTIFICATION",
+                    "ADMIN_REWARD_CUSTOM",
+                    "ADMIN_REWARD_DAYS",
+                    "ADMIN_REWARD_PLAN",
+                    "ADMIN_REWARD_POINTS",
+                    "REFERRAL_REWARD_GRANTED"
+                )
+            ) {
+                return ReadyTemplateCategory.REWARDS
+            }
             val combined = "${rawCategory.trim().lowercase(Locale.ROOT)} ${templateKey.trim().lowercase(Locale.ROOT)}"
             return when {
                 combined.contains("welcome") || combined.contains("register") ||
@@ -267,6 +354,7 @@ class MessageTemplatesClient(
                 combined.contains("reward") || combined.contains("referral") ||
                     combined.contains("invite") || combined.contains("invit") ||
                     combined.contains("point") || combined.contains("bonus") ||
+                    combined.contains("grant") ||
                     combined.contains("مكافأ") || combined.contains("إحالة") || combined.contains("دعوة") ->
                     ReadyTemplateCategory.REWARDS
                 else -> ReadyTemplateCategory.GENERAL

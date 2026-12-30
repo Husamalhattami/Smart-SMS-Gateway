@@ -144,23 +144,31 @@ object PhoneNumberNormalizer {
             .trim()
     }
 
-    fun buildMessageBody(template: String, otpCode: String, customMessage: String? = null): String {
-        val raw = if (!customMessage.isNullOrBlank()) {
-            if (customMessage.contains("{code}")) {
-                customMessage.replace("{code}", otpCode)
-            } else {
-                customMessage
-            }
-        } else if (template.isNotBlank()) {
-            if (template.contains("{code}")) {
-                template.replace("{code}", otpCode)
-            } else {
-                "$template: $otpCode"
-            }
-        } else {
-            return ""
+    fun buildMessageBody(
+        template: String,
+        otpCode: String,
+        customMessage: String? = null,
+        expiryMinutes: String? = null
+    ): String {
+        val source = when {
+            !customMessage.isNullOrBlank() -> customMessage
+            template.isNotBlank() -> template
+            else -> return ""
         }
-        return normalizeMessageFormatting(raw)
+        var rendered = source
+            .replace("{OTP_CODE}", otpCode)
+            .replace("{otp_code}", otpCode)
+            .replace("{code}", otpCode)
+        val cleanExpiry = expiryMinutes?.trim().orEmpty()
+        if (cleanExpiry.isNotEmpty()) {
+            rendered = rendered
+                .replace("{EXPIRY_MINUTES}", cleanExpiry)
+                .replace("{expiry_minutes}", cleanExpiry)
+        }
+        if (customMessage.isNullOrBlank() && rendered == source && otpCode.isNotBlank()) {
+            rendered = "$template: $otpCode"
+        }
+        return normalizeMessageFormatting(rendered)
     }
 
     fun buildRewardMessageBody(

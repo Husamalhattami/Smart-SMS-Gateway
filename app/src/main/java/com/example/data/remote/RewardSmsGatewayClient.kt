@@ -35,7 +35,8 @@ data class RemoteRewardSmsRequest(
     val authFlagAllowed: Boolean = false,
     val sourceAllowed: Boolean = false,
     val remoteRetryCount: Int = 0,
-    val maxRetries: Int = 3
+    val maxRetries: Int = 3,
+    val templateKey: String? = null
 ) {
     /**
      * Unique internal tracking ID generated locally by Smart SMS Gateway.
@@ -233,6 +234,9 @@ class RewardSmsGatewayClient(
         val remoteRetries = parseIntField(row["retry_count"], 0).coerceAtLeast(0)
         val maxRetries = parseIntField(row["max_retries"], defaultMaxRetries).coerceIn(0, 10)
 
+        val templateKey = listOf("template_key", "message_template_key")
+            .firstNotNullOfOrNull { row[it]?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+
         return RemoteRewardSmsRequest(
             id = id,
             requestId = requestId,
@@ -249,7 +253,8 @@ class RewardSmsGatewayClient(
             authFlagAllowed = authOk,
             sourceAllowed = sourceAllowed,
             remoteRetryCount = remoteRetries,
-            maxRetries = maxRetries
+            maxRetries = maxRetries,
+            templateKey = templateKey
         )
     }
 

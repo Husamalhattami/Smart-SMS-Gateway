@@ -13,7 +13,12 @@ import com.example.data.local.OtpStatus
 import com.example.data.local.SecretStorage
 import com.example.data.remote.MessageTemplatesClient
 import com.example.data.remote.RewardSmsGatewayClient
+import com.example.data.remote.SmsChannelSupport
 import com.example.data.remote.SupabaseClient
+import com.example.data.templates.ApprovedTemplateKeys
+import com.example.data.templates.ReadyMessageCatalog
+import com.example.data.templates.ReadyMessageTemplate
+import com.example.data.templates.ReadyTemplateCategory
 import com.example.sms.AndroidSmsDispatcher
 import com.example.sms.OtpGatewayEngine
 import com.example.sms.SimCardManager
@@ -327,5 +332,240 @@ class CentralMessageTemplatesRobolectricTest {
         assertEquals(OtpStatus.FAILED, rewardRow!!.status)
         assertFalse(rewardRow.smsDispatched)
         assertTrue(rewardRow.lastError.orEmpty().isNotBlank())
+    }
+
+    @Test
+    fun `channel classifier accepts IN_APP_AND_SMS and IN_APP_AND_OPTIONAL_SMS while rejecting IN_APP only and negated SMS`() {
+        assertEquals(SmsChannelSupport.REQUIRED_SMS, MessageTemplatesClient.classifyChannel("SMS"))
+        assertEquals(SmsChannelSupport.REQUIRED_SMS, MessageTemplatesClient.classifyChannel("IN_APP_AND_SMS"))
+        assertEquals(SmsChannelSupport.OPTIONAL_SMS, MessageTemplatesClient.classifyChannel("IN_APP_AND_OPTIONAL_SMS"))
+        assertEquals(SmsChannelSupport.NOT_SMS, MessageTemplatesClient.classifyChannel("IN_APP"))
+        assertEquals(SmsChannelSupport.NOT_SMS, MessageTemplatesClient.classifyChannel("IN_APP_ONLY"))
+        assertEquals(SmsChannelSupport.NOT_SMS, MessageTemplatesClient.classifyChannel("NO_SMS"))
+        assertEquals(SmsChannelSupport.NOT_SMS, MessageTemplatesClient.classifyChannel("NON_SMS"))
+
+        assertTrue(MessageTemplatesClient.isSmsChannel("IN_APP_AND_SMS"))
+        assertTrue(MessageTemplatesClient.isSmsChannel("IN_APP_AND_OPTIONAL_SMS"))
+        assertFalse(MessageTemplatesClient.isSmsChannel("IN_APP"))
+        assertFalse(MessageTemplatesClient.isSmsChannel("IN_APP_ONLY"))
+
+        assertTrue(MessageTemplatesClient.channelBadgeArabic("IN_APP_AND_OPTIONAL_SMS").contains("اختياري"))
+        assertTrue(MessageTemplatesClient.channelBadgeArabic("IN_APP_AND_SMS").contains("SMS"))
+        assertTrue(MessageTemplatesClient.channelBadgeArabic("IN_APP").contains("غير مخصص"))
+    }
+
+    @Test
+    fun `approved OTP and reward keys resolve accurately without inventing unknown keys`() {
+        // 3 real OTP keys
+        assertEquals(
+            ApprovedTemplateKeys.OTP_ACTIVATION,
+            ApprovedTemplateKeys.resolveOtpTemplateKey(purposeOrEvent = "activation")
+        )
+        assertEquals(
+            ApprovedTemplateKeys.OTP_PASSWORD_RESET,
+            ApprovedTemplateKeys.resolveOtpTemplateKey(purposeOrEvent = "password_reset")
+        )
+        assertEquals(
+            ApprovedTemplateKeys.OTP_PHONE_VERIFICATION,
+            ApprovedTemplateKeys.resolveOtpTemplateKey(purposeOrEvent = "phone_verification")
+        )
+        assertEquals(
+            ApprovedTemplateKeys.OTP_ACTIVATION,
+            ApprovedTemplateKeys.resolveOtpTemplateKey(explicitTemplateKey = "OTP_ACTIVATION")
+        )
+        assertNull(ApprovedTemplateKeys.resolveOtpTemplateKey(purposeOrEvent = "unknown_flow"))
+
+        // 6 real Reward/Referral keys
+        assertEquals(
+            ApprovedTemplateKeys.REFERRAL_REWARD_GRANTED,
+            ApprovedTemplateKeys.resolveRewardTemplateKey(rewardType = "إحالة صديق", messageType = "REFERRAL")
+        )
+        assertEquals(
+            ApprovedTemplateKeys.ADMIN_REWARD_POINTS,
+            ApprovedTemplateKeys.resolveRewardTemplateKey(rewardType = "نقاط")
+        )
+        assertEquals(
+            ApprovedTemplateKeys.ADMIN_REWARD_DAYS,
+            ApprovedTemplateKeys.resolveRewardTemplateKey(rewardType = "أيام مجانية")
+        )
+        assertEquals(
+            ApprovedTemplateKeys.ADMIN_REWARD_PLAN,
+            ApprovedTemplateKeys.resolveRewardTemplateKey(rewardType = "ترقية باقة")
+        )
+        assertEquals(
+            ApprovedTemplateKeys.ADMIN_REWARD_CUSTOM,
+            ApprovedTemplateKeys.resolveRewardTemplateKey(rewardType = "مكافأة مخصصة")
+        )
+        assertEquals(
+            ApprovedTemplateKeys.ADMIN_GRANT_NOTIFICATION,
+            ApprovedTemplateKeys.resolveRewardTemplateKey(rewardType = "منحة إدارية", messageType = "ADMIN_REWARD")
+        )
+        assertNull(ApprovedTemplateKeys.resolveRewardTemplateKey(rewardType = "غير_معروف", messageType = "UNKNOWN"))
+    }
+
+    @Test
+    fun `renderAndValidate maps uppercase OTP_CODE and EXPIRY_MINUTES aliases and enforces required_vars`() {
+        val otpTpl = ReadyMessageTemplate(
+            id = ApprovedTemplateKeys.OTP_ACTIVATION,
+            name = "تفعيل الحساب",
+            category = ReadyTemplateCategory.WELCOME,
+            body = "رمز التفعيل: {OTP_CODE} (صالح لمدة {EXPIRY_MINUTES} دقائق)",
+            requiredVars = ApprovedTemplateKeys.OTP_REQUIRED_VARS,
+            optionalVars = ApprovedTemplateKeys.OTP_OPTIONAL_VARS,
+            channel = "IN_APP_AND_SMS"
+        )
+        assertTrue(otpTpl.isSmsAllowed)
+        assertTrue(otpTpl.isRequiredVariable("OTP_CODE"))
+        assertTrue(otpTpl.isOptionalVariable("EXPIRY_MINUTES"))
+
+        // Missing required OTP_CODE fails validation
+        val missingCode = ReadyMessageCatalog.renderAndValidate(
+            otpTpl,
+            mapOf("EXPIRY_MINUTES" to "5")
+        )
+        assertFalse(missingCode.isValidForSend)
+        assertEquals(listOf("OTP_CODE"), missingCode.missingRequiredVars)
+
+        // App lowercase aliases map cleanly to uppercase DB vars
+        val ok = ReadyMessageCatalog.renderAndValidate(
+            otpTpl,
+            mapOf("code" to "482910", "expiry_minutes" to "5")
+        )
+        assertTrue(ok.isValidForSend)
+        assertEquals("رمز التفعيل: 482910 (صالح لمدة 5 دقائق)", ok.renderedText)
+
+        // Alias population bridges subscriber lowercase fields -> uppercase DB placeholders
+        val populated = ReadyMessageCatalog.populateMatchingAliases(
+            placeholders = listOf("NAME", "PLAN", "END_DATE"),
+            canonicalValues = mapOf("name" to "أحمد", "plan" to "الذهبية", "end_date" to "2026-12-31"),
+            existingValues = emptyMap()
+        )
+        assertEquals("أحمد", populated["NAME"])
+        assertEquals("الذهبية", populated["PLAN"])
+        assertEquals("2026-12-31", populated["END_DATE"])
+    }
+
+    @Test
+    fun `engine fetches approved OTP_ACTIVATION and REFERRAL_REWARD_GRANTED from message_templates and blocks IN_APP only`() = runTest {
+        prefs.updateConnectionSettings(
+            supabaseUrl = "https://demo-project.supabase.co",
+            tableName = "otp_requests",
+            phoneColumn = "phone",
+            codeColumn = "otp_code",
+            messageColumn = "message",
+            statusColumn = "status",
+            pollIntervalSeconds = 10,
+            maxRetries = 1,
+            smsTemplate = "",
+            autoStartOnBoot = true
+        )
+        prefs.updateRewardGatewaySettings(enabled = true, functionName = "reward-sms-gateway")
+
+        val templatesJson = """
+            [
+              {
+                "template_key": "OTP_ACTIVATION",
+                "title_ar": "رمز تفعيل الحساب",
+                "category": "auth",
+                "body_template": "رمز التفعيل الخاص بك: {OTP_CODE} - صالح لمدة {EXPIRY_MINUTES} دقائق",
+                "required_vars": ["OTP_CODE"],
+                "optional_vars": ["EXPIRY_MINUTES"],
+                "channel": "SMS",
+                "is_active": true
+              },
+              {
+                "template_key": "REFERRAL_REWARD_GRANTED",
+                "title_ar": "مكافأة إحالة",
+                "category": "rewards",
+                "body_template": "مبروك {NAME}، تم منحك {REWARD_VALUE}",
+                "required_vars": ["NAME", "REWARD_VALUE"],
+                "optional_vars": [],
+                "channel": "IN_APP_AND_OPTIONAL_SMS",
+                "is_active": true
+              },
+              {
+                "template_key": "OTP_PASSWORD_RESET",
+                "title_ar": "إعادة تعيين كلمة المرور",
+                "category": "auth",
+                "body_template": "رمز الاستعادة: {OTP_CODE}",
+                "required_vars": ["OTP_CODE"],
+                "optional_vars": ["EXPIRY_MINUTES"],
+                "channel": "IN_APP",
+                "is_active": true
+              }
+            ]
+        """.trimIndent()
+
+        var otpFetched = false
+        var rewardFetched = false
+        val okHttp = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val reqBody = req.body?.let { b ->
+                val buf = okio.Buffer()
+                b.writeTo(buf)
+                buf.readUtf8()
+            }.orEmpty()
+            when {
+                url.contains("/rest/v1/message_templates") ->
+                    jsonResponse(req, 200, templatesJson)
+                url.contains("/rest/v1/otp_requests") && req.method == "GET" && !otpFetched -> {
+                    otpFetched = true
+                    jsonResponse(
+                        req,
+                        200,
+                        """[
+                          {"id":"otp-act-1","phone":"771111111","otp_code":"654321","purpose":"activation","expiry_minutes":"5","status":"pending"},
+                          {"id":"otp-inapp-2","phone":"773333333","otp_code":"111222","template_key":"OTP_PASSWORD_RESET","status":"pending"}
+                        ]"""
+                    )
+                }
+                url.contains("/rest/v1/otp_requests") && req.method == "PATCH" -> {
+                    jsonResponse(req, 200, """[{"id":"claimed","status":"processing"}]""")
+                }
+                url.contains("/functions/v1/reward-sms-gateway") && reqBody.contains("fetch_pending_rewards") && !rewardFetched -> {
+                    rewardFetched = true
+                    jsonResponse(
+                        req,
+                        200,
+                        """{"requests":[{"id":"rwd-ref-1","request_id":"req-ref-1","phone":"772222222","recipient_name":"سالم","reward_type":"إحالة","reward_value":"100 نقطة","template_key":"REFERRAL_REWARD_GRANTED","source_app":"smart_worker","is_authorized":true,"status":"PENDING"}]}"""
+                    )
+                }
+                url.contains("/functions/v1/reward-sms-gateway") && reqBody.contains("claim_reward_request") ->
+                    jsonResponse(req, 200, """{"claimed":true}""")
+                url.contains("/functions/v1/reward-sms-gateway") && reqBody.contains("report_reward_status") ->
+                    jsonResponse(req, 200, """{"updated":true}""")
+                else -> jsonResponse(req, 200, "[]")
+            }
+        }.build()
+
+        val engine = OtpGatewayEngine(
+            dao = db.otpMessageDao(),
+            preferences = prefs,
+            secretStorage = TemplatesTestSecretStorage(),
+            supabaseClient = SupabaseClient(okHttp),
+            smsDispatcher = AndroidSmsDispatcher(context),
+            simCardManager = SimCardManager(context),
+            readinessProvider = { DeviceReadinessState() },
+            rewardGatewayClient = RewardSmsGatewayClient(okHttp),
+            messageTemplatesClient = MessageTemplatesClient(okHttp),
+            batchPaceDelayMs = 0L
+        )
+
+        val summary = engine.runCycle()
+        assertEquals("Expected OTP_ACTIVATION + REFERRAL_REWARD_GRANTED dispatched, IN_APP blocked", 2, summary.dispatchedCount)
+
+        val actRow = db.otpMessageDao().getByRemoteId("otp-act-1")!!
+        assertEquals(OtpStatus.SENDING, actRow.status)
+        assertEquals("رمز التفعيل الخاص بك: 654321 - صالح لمدة 5 دقائق", actRow.messageBody)
+
+        val inAppRow = db.otpMessageDao().getByRemoteId("otp-inapp-2")!!
+        assertEquals(OtpStatus.FAILED, inAppRow.status)
+        assertFalse(inAppRow.smsDispatched)
+        assertTrue(inAppRow.lastError.orEmpty().contains("IN_APP"))
+
+        val refRow = db.otpMessageDao().getByRemoteId("reward:rwd-ref-1")!!
+        assertEquals(OtpStatus.SENDING, refRow.status)
+        assertEquals("مبروك سالم، تم منحك 100 نقطة", refRow.messageBody)
     }
 }

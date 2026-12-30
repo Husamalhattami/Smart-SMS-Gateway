@@ -74,6 +74,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.example.data.remote.MessageTemplatesClient
 import com.example.data.remote.SubscriberInfo
 import com.example.data.templates.ReadyMessageCatalog
 import com.example.data.templates.ReadyMessageTemplate
@@ -792,11 +793,7 @@ private fun TemplateCatalogCard(
                 }
                 Spacer(modifier = Modifier.width(8.dp))
                 val channelColor = if (template.isSmsAllowed) GatewayTeal else GatewayCoral
-                val channelLabel = if (template.isSmsAllowed) {
-                    "القناة: ${template.channel.ifBlank { "SMS" }}"
-                } else {
-                    "غير مخصص لـ SMS (${template.channel.ifBlank { "غير محددة" }})"
-                }
+                val channelLabel = "القناة: ${MessageTemplatesClient.channelBadgeArabic(template.channel)}"
                 Surface(
                     color = channelColor.copy(alpha = 0.14f),
                     shape = RoundedCornerShape(6.dp),
@@ -947,6 +944,11 @@ private fun TemplateEditorCard(
                     )
                     template.placeholders.forEach { key ->
                         val def = ReadyMessageCatalog.getVariableDefinition(key)
+                        val requirementTag = when {
+                            template.isRequiredVariable(key) -> " • مطلوب"
+                            template.isOptionalVariable(key) -> " • اختياري"
+                            else -> ""
+                        }
                         OutlinedTextField(
                             value = state.variableValues[key].orEmpty(),
                             onValueChange = { onVariableChanged(key, it) },
@@ -954,7 +956,7 @@ private fun TemplateEditorCard(
                                 .fillMaxWidth()
                                 .testTag("template_var_$key"),
                             singleLine = true,
-                            label = { Text("${def.labelArabic} ({$key})") },
+                            label = { Text("${def.labelArabic} ({$key})$requirementTag") },
                             placeholder = { Text(def.hintArabic) },
                             shape = RoundedCornerShape(12.dp),
                             colors = OutlinedTextFieldDefaults.colors(

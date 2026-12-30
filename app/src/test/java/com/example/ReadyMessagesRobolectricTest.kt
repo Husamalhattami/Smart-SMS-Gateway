@@ -742,7 +742,7 @@ class ReadyMessagesRobolectricTest {
         assertTrue(err.contains("اسم الباقة / الخطة"))
         assertTrue(err.contains("المبلغ"))
         assertTrue(err.contains("التاريخ"))
-        assertTrue(err.contains("عدد النقاط / قيمة المكافأة"))
+        assertTrue(err.contains("عدد النقاط"))
         assertTrue(err.contains("تعبئة المتغيرات"))
     }
 

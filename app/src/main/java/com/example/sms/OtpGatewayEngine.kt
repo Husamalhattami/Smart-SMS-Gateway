@@ -13,12 +13,15 @@ import com.example.data.local.OtpStatus
 import com.example.data.local.SecretStorage
 import com.example.data.local.SmsMessageType
 import com.example.data.local.SmsSourceQueue
+import com.example.data.remote.MessageTemplatesClient
 import com.example.data.remote.RemoteDispatchClaimResult
 import com.example.data.remote.RemoteRewardSmsRequest
 import com.example.data.remote.RewardSmsGatewayClient
 import com.example.data.remote.SubscriberInfo
 import com.example.data.remote.SubscriptionDateParser
 import com.example.data.remote.SupabaseClient
+import com.example.data.templates.ApprovedTemplateKeys
+import com.example.data.templates.ReadyMessageCatalog
 import com.example.util.DeviceReadinessState
 import com.example.util.PhoneNormalizationResult
 import com.example.util.PhoneNumberNormalizer
@@ -76,6 +79,7 @@ class OtpGatewayEngine(
     private val optOutDao: OptOutDao? = null,
     private val readinessProvider: ReadinessProvider = ReadinessProvider { DeviceReadinessState() },
     private val rewardGatewayClient: RewardSmsGatewayClient = RewardSmsGatewayClient(),
+    private val messageTemplatesClient: MessageTemplatesClient = MessageTemplatesClient(),
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val batchPaceDelayMs: Long = 350L
 ) {
@@ -697,29 +701,56 @@ class OtpGatewayEngine(
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
         val messageBody = if (isReward) {
-            if (rawOriginalMessage.isNullOrBlank()) {
-                dao.insertIfAbsent(
-                    OtpMessageEntity(
-                        id = "remote-${req.remoteId}",
-                        remoteId = req.remoteId,
-                        sourceQueue = SmsSourceQueue.OTP_REQUESTS.name,
-                        phoneRaw = req.phoneRaw,
-                        phoneNormalized = req.phoneRaw,
-                        otpCode = "-",
-                        messageBody = EMPTY_REWARD_BODY_FALLBACK,
-                        status = OtpStatus.FAILED,
-                        maxRetries = config.maxRetries,
-                        lastError = "نص رسالة المكافأة مفقود في قاعدة البيانات — أُلغي الإرسال لمنع استخدام قالب محلي غير معتمد.",
-                        syncedToSupabase = false,
-                        createdAt = now,
-                        updatedAt = now,
-                        messageType = SmsMessageType.REWARD.name,
-                        recipientName = cleanRecipientName
-                    )
+            if (!rawOriginalMessage.isNullOrBlank()) {
+                val rewardVars = buildRewardVariableMap(
+                    recipientName = cleanRecipientName,
+                    rewardType = req.rewardType,
+                    rewardValue = req.rewardValue,
+                    rewardReason = req.rewardReason,
+                    rewardDetails = req.rewardDetails
                 )
-                return null
+                ReadyMessageCatalog.renderTemplate(rawOriginalMessage, rewardVars)
+            } else {
+                val resolvedKey = ApprovedTemplateKeys.resolveRewardTemplateKey(
+                    explicitTemplateKey = req.templateKey,
+                    rewardType = req.rewardType,
+                    messageType = req.requestType
+                )
+                val resolved = resolveCentralTemplateMessage(
+                    config = config,
+                    templateKey = resolvedKey,
+                    variables = buildRewardVariableMap(
+                        recipientName = cleanRecipientName,
+                        rewardType = req.rewardType,
+                        rewardValue = req.rewardValue,
+                        rewardReason = req.rewardReason,
+                        rewardDetails = req.rewardDetails
+                    ),
+                    missingKeyReason = "نص رسالة المكافأة مفقود في قاعدة البيانات ولا يوجد template_key معتمد مطابق — أُلغي الإرسال لمنع استخدام قالب محلي غير معتمد."
+                )
+                resolved.getOrElse { err ->
+                    dao.insertIfAbsent(
+                        OtpMessageEntity(
+                            id = "remote-${req.remoteId}",
+                            remoteId = req.remoteId,
+                            sourceQueue = SmsSourceQueue.OTP_REQUESTS.name,
+                            phoneRaw = req.phoneRaw,
+                            phoneNormalized = req.phoneRaw,
+                            otpCode = "-",
+                            messageBody = EMPTY_REWARD_BODY_FALLBACK,
+                            status = OtpStatus.FAILED,
+                            maxRetries = config.maxRetries,
+                            lastError = err.message ?: "تعذر تجهيز نص رسالة المكافأة من القالب المركزي.",
+                            syncedToSupabase = false,
+                            createdAt = now,
+                            updatedAt = now,
+                            messageType = SmsMessageType.REWARD.name,
+                            recipientName = cleanRecipientName
+                        )
+                    )
+                    return null
+                }
             }
-            rawOriginalMessage
         } else {
             if (req.otpCode.isBlank()) {
                 dao.insertIfAbsent(
@@ -742,33 +773,49 @@ class OtpGatewayEngine(
                 )
                 return null
             }
-            // Fail-closed: require final message text rendered from Supabase public.message_templates.
-            // Never fall back to hardcoded local OTP templates.
-            if (rawOriginalMessage.isNullOrBlank()) {
-                dao.insertIfAbsent(
-                    OtpMessageEntity(
-                        id = "remote-${req.remoteId}",
-                        remoteId = req.remoteId,
-                        sourceQueue = SmsSourceQueue.OTP_REQUESTS.name,
-                        phoneRaw = req.phoneRaw,
-                        phoneNormalized = req.phoneRaw,
-                        otpCode = req.otpCode,
-                        messageBody = "",
-                        status = OtpStatus.FAILED,
-                        maxRetries = config.maxRetries,
-                        lastError = "نص رسالة التحقق مفقود في public.otp_requests — يجب توفير النص النهائي من جدول public.message_templates دون استخدام قالب محلي بديل.",
-                        syncedToSupabase = false,
-                        createdAt = now,
-                        updatedAt = now,
-                        messageType = SmsMessageType.OTP.name
-                    )
-                )
-                return null
+            val otpVars = buildMap {
+                put("OTP_CODE", req.otpCode)
+                put("code", req.otpCode)
+                req.expiryMinutes?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    put("EXPIRY_MINUTES", it)
+                    put("expiry_minutes", it)
+                }
             }
-            if (rawOriginalMessage.contains("{code}")) {
-                rawOriginalMessage.replace("{code}", req.otpCode)
+            if (!rawOriginalMessage.isNullOrBlank()) {
+                ReadyMessageCatalog.renderTemplate(rawOriginalMessage, otpVars)
             } else {
-                rawOriginalMessage
+                // Fail-closed: fetch one of the 3 approved DB OTP keys (OTP_ACTIVATION, OTP_PASSWORD_RESET, OTP_PHONE_VERIFICATION)
+                val resolvedKey = ApprovedTemplateKeys.resolveOtpTemplateKey(
+                    explicitTemplateKey = req.templateKey,
+                    purposeOrEvent = req.purpose ?: req.requestType
+                )
+                val resolved = resolveCentralTemplateMessage(
+                    config = config,
+                    templateKey = resolvedKey,
+                    variables = otpVars,
+                    missingKeyReason = "نص رسالة التحقق مفقود في public.otp_requests ولم يُحدَّد template_key معتمد (OTP_ACTIVATION / OTP_PASSWORD_RESET / OTP_PHONE_VERIFICATION) — أُلغي الإرسال دون استخدام قالب محلي بديل."
+                )
+                resolved.getOrElse { err ->
+                    dao.insertIfAbsent(
+                        OtpMessageEntity(
+                            id = "remote-${req.remoteId}",
+                            remoteId = req.remoteId,
+                            sourceQueue = SmsSourceQueue.OTP_REQUESTS.name,
+                            phoneRaw = req.phoneRaw,
+                            phoneNormalized = req.phoneRaw,
+                            otpCode = req.otpCode,
+                            messageBody = "",
+                            status = OtpStatus.FAILED,
+                            maxRetries = config.maxRetries,
+                            lastError = err.message ?: "تعذر تجهيز نص رسالة التحقق من القالب المركزي.",
+                            syncedToSupabase = false,
+                            createdAt = now,
+                            updatedAt = now,
+                            messageType = SmsMessageType.OTP.name
+                        )
+                    )
+                    return null
+                }
             }
         }
 
@@ -911,37 +958,59 @@ class OtpGatewayEngine(
             return
         }
 
-        // Preserve exact original message text from the database without rephrasing or prepending headers
+        // Preserve exact original message text from the database without rephrasing or prepending headers.
+        // When message body is absent, strictly resolve one of the 6 approved Supabase reward template keys.
         val rawOriginalMessage = req.customMessage
             ?.replace("\r\n", "\n")
             ?.replace("\r", "\n")
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
-        val builtBody = rawOriginalMessage.orEmpty()
-        if (builtBody.isBlank()) {
-            saveOrUpdate(
-                OtpMessageEntity(
-                    id = localId,
-                    remoteId = namespacedRemoteId,
-                    remoteRequestId = req.id,
-                    externalMessageId = trackingId,
-                    sourceQueue = SmsSourceQueue.REWARD_SMS_REQUESTS.name,
-                    phoneRaw = req.phoneRaw,
-                    phoneNormalized = req.phoneRaw,
-                    otpCode = "-",
-                    messageBody = EMPTY_REWARD_BODY_FALLBACK,
-                    status = OtpStatus.FAILED,
-                    retryCount = effectiveRetries,
-                    maxRetries = effectiveMaxRetries,
-                    lastError = "نص رسالة المكافأة مفقود في reward_sms_requests — أُلغي الإرسال لمنع استخدام قالب محلي غير معتمد.",
-                    syncedToSupabase = false,
-                    createdAt = existing?.createdAt ?: now,
-                    updatedAt = now,
-                    messageType = resolvedMessageType,
-                    recipientName = cleanRecipientName
-                )
+        val rewardVars = buildRewardVariableMap(
+            recipientName = cleanRecipientName,
+            rewardType = req.rewardType,
+            rewardValue = req.rewardValue,
+            rewardReason = req.rewardReason,
+            rewardDetails = req.rewardDetails
+        )
+        val builtBody = if (!rawOriginalMessage.isNullOrBlank()) {
+            ReadyMessageCatalog.renderTemplate(rawOriginalMessage, rewardVars)
+        } else {
+            val resolvedKey = ApprovedTemplateKeys.resolveRewardTemplateKey(
+                explicitTemplateKey = req.templateKey,
+                rewardType = req.rewardType,
+                messageType = resolvedMessageType
             )
-            return
+            val resolved = resolveCentralTemplateMessage(
+                config = config,
+                templateKey = resolvedKey,
+                variables = rewardVars,
+                missingKeyReason = "نص رسالة المكافأة مفقود في reward_sms_requests ولا يوجد قالب معتمد مطابق في public.message_templates — أُلغي الإرسال لمنع استخدام قالب محلي غير معتمد."
+            )
+            resolved.getOrElse { err ->
+                saveOrUpdate(
+                    OtpMessageEntity(
+                        id = localId,
+                        remoteId = namespacedRemoteId,
+                        remoteRequestId = req.id,
+                        externalMessageId = trackingId,
+                        sourceQueue = SmsSourceQueue.REWARD_SMS_REQUESTS.name,
+                        phoneRaw = req.phoneRaw,
+                        phoneNormalized = req.phoneRaw,
+                        otpCode = "-",
+                        messageBody = EMPTY_REWARD_BODY_FALLBACK,
+                        status = OtpStatus.FAILED,
+                        retryCount = effectiveRetries,
+                        maxRetries = effectiveMaxRetries,
+                        lastError = err.message ?: "تعذر تجهيز نص رسالة المكافأة من القالب المركزي.",
+                        syncedToSupabase = false,
+                        createdAt = existing?.createdAt ?: now,
+                        updatedAt = now,
+                        messageType = resolvedMessageType,
+                        recipientName = cleanRecipientName
+                    )
+                )
+                return
+            }
         }
 
         when (val normalized = PhoneNumberNormalizer.normalize(req.phoneRaw)) {
@@ -1708,5 +1777,82 @@ class OtpGatewayEngine(
             sdf.timeZone = TimeZone.getTimeZone("UTC")
             return sdf.format(Date(millis))
         }
+    }
+
+    private fun buildRewardVariableMap(
+        recipientName: String?,
+        rewardType: String?,
+        rewardValue: String?,
+        rewardReason: String?,
+        rewardDetails: String?
+    ): Map<String, String> = buildMap {
+        recipientName?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            put("NAME", it); put("USER_NAME", it); put("RECIPIENT_NAME", it); put("name", it)
+        }
+        rewardType?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            put("REWARD_TYPE", it); put("reward_type", it)
+        }
+        rewardValue?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            put("REWARD_VALUE", it); put("reward_value", it)
+            put("POINTS", it); put("points", it)
+            put("DAYS", it); put("days", it)
+            put("PLAN", it); put("plan", it)
+            put("AMOUNT", it); put("amount", it)
+        }
+        rewardReason?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            put("REASON", it); put("reason", it)
+        }
+        rewardDetails?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            put("DETAILS", it); put("details", it)
+        }
+    }
+
+    private suspend fun resolveCentralTemplateMessage(
+        config: GatewayConfig,
+        templateKey: String?,
+        variables: Map<String, String>,
+        missingKeyReason: String
+    ): Result<String> {
+        if (templateKey.isNullOrBlank()) {
+            return Result.failure(IllegalStateException(missingKeyReason))
+        }
+        val apiKey = secretStorage.getSupabaseApiKey()
+        val fetched = messageTemplatesClient.fetchTemplateByKey(config, apiKey, templateKey)
+            .getOrElse { return Result.failure(it) }
+
+        if (!fetched.isSmsAllowed) {
+            val ch = fetched.channel.ifBlank { "غير محددة" }
+            return Result.failure(
+                IllegalStateException(
+                    "القالب المعتمد (${fetched.templateKey}) مخصّص لقناة غير مدعومة عبر SMS ($ch) — تم منع الإرسال."
+                )
+            )
+        }
+
+        val readyTemplate = fetched.toReadyMessageTemplate()
+        val validation = ReadyMessageCatalog.renderAndValidate(readyTemplate, variables)
+        if (validation.missingRequiredVars.isNotEmpty()) {
+            val missing = validation.missingRequiredVars.joinToString("، ")
+            return Result.failure(
+                IllegalStateException(
+                    "تعذر إرسال القالب (${fetched.templateKey}): متغيرات مطلوبة ناقصة ($missing)."
+                )
+            )
+        }
+        if (validation.remainingPlaceholders.isNotEmpty()) {
+            val remaining = validation.remainingPlaceholders.joinToString("، ") { "{$it}" }
+            return Result.failure(
+                IllegalStateException(
+                    "تعذر إرسال القالب (${fetched.templateKey}): بقيت متغيرات غير معبأة في نص الرسالة ($remaining)."
+                )
+            )
+        }
+        val finalText = PhoneNumberNormalizer.normalizeMessageFormatting(validation.renderedText)
+        if (finalText.isBlank()) {
+            return Result.failure(
+                IllegalStateException("نص القالب (${fetched.templateKey}) فارغ بعد تجهيز المتغيرات.")
+            )
+        }
+        return Result.success(finalText)
     }
 }

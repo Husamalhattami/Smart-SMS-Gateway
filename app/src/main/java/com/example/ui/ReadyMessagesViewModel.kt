@@ -782,31 +782,32 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
 
     fun selectSubscriber(subscriber: SubscriberInfo) {
         _uiState.update { state ->
-            val updatedVars = state.variableValues.toMutableMap()
             val prevSub = state.selectedSubscriber
-
-            val nextName = subscriber.name.trim()
-            if (nextName.isNotEmpty() &&
-                (updatedVars["name"].isNullOrBlank() || updatedVars["name"] == prevSub?.name?.trim())
-            ) {
-                updatedVars["name"] = nextName
+            val canonicalNew = buildMap {
+                subscriber.name.trim().takeIf { it.isNotEmpty() }?.let { put("name", it) }
+                subscriber.planName.trim()
+                    .takeIf { it.isNotEmpty() && it != "بدون باقة" && it != "—" }
+                    ?.let { put("plan", it) }
+                subscriber.endDateFormatted.trim()
+                    .takeIf { it.isNotEmpty() && it != "—" && it != "غير محدد" }
+                    ?.let { put("date", it); put("end_date", it) }
+                subscriber.daysRemaining?.takeIf { it >= 0 }?.let { put("days", it.toString()) }
             }
-
-            val nextPlan = subscriber.planName.trim()
-            if (nextPlan.isNotEmpty() && nextPlan != "بدون باقة" && nextPlan != "—" &&
-                (updatedVars["plan"].isNullOrBlank() || updatedVars["plan"] == prevSub?.planName?.trim())
-            ) {
-                updatedVars["plan"] = nextPlan
-            }
-
-            val nextDate = subscriber.endDateFormatted.trim()
-            if (nextDate.isNotEmpty() && nextDate != "—" && nextDate != "غير محدد" &&
-                (updatedVars["date"].isNullOrBlank() || updatedVars["date"] == prevSub?.endDateFormatted?.trim())
-            ) {
-                updatedVars["date"] = nextDate
+            val canonicalPrev = buildMap {
+                prevSub?.name?.trim()?.takeIf { it.isNotEmpty() }?.let { put("name", it) }
+                prevSub?.planName?.trim()?.takeIf { it.isNotEmpty() }?.let { put("plan", it) }
+                prevSub?.endDateFormatted?.trim()?.takeIf { it.isNotEmpty() }?.let { put("date", it); put("end_date", it) }
+                prevSub?.daysRemaining?.takeIf { it >= 0 }?.let { put("days", it.toString()) }
             }
 
             val selected = state.selectedTemplate
+            val updatedVars = ReadyMessageCatalog.populateMatchingAliases(
+                placeholders = selected?.placeholders.orEmpty(),
+                canonicalValues = canonicalNew,
+                existingValues = state.variableValues,
+                previousCanonicalValues = canonicalPrev
+            )
+
             val nextText = if (state.isMessageManuallyEdited || selected == null) {
                 state.editableMessageText
             } else {
@@ -829,13 +830,15 @@ class ReadyMessagesViewModel(application: Application) : AndroidViewModel(applic
 
     fun setManualRecipientName(name: String) {
         _uiState.update { state ->
-            val updatedVars = state.variableValues.toMutableMap()
-            val prevName = state.manualRecipientName.trim()
-            val cleanName = name.trim()
-            if (updatedVars["name"].isNullOrBlank() || updatedVars["name"] == prevName) {
-                updatedVars["name"] = cleanName
-            }
             val selected = state.selectedTemplate
+            val canonicalNew = name.trim().takeIf { it.isNotEmpty() }?.let { mapOf("name" to it) }.orEmpty()
+            val canonicalPrev = state.manualRecipientName.trim().takeIf { it.isNotEmpty() }?.let { mapOf("name" to it) }.orEmpty()
+            val updatedVars = ReadyMessageCatalog.populateMatchingAliases(
+                placeholders = selected?.placeholders.orEmpty(),
+                canonicalValues = canonicalNew,
+                existingValues = state.variableValues,
+                previousCanonicalValues = canonicalPrev
+            )
             val nextText = if (state.isMessageManuallyEdited || selected == null) {
                 state.editableMessageText
             } else {

@@ -37,7 +37,10 @@ data class RemoteOtpRequest(
     val rawStatus: String = "pending",
     val authFlagAllowed: Boolean = true,
     val sourceAppAllowed: Boolean = true,
-    val rawAuthFlag: String? = null
+    val rawAuthFlag: String? = null,
+    val templateKey: String? = null,
+    val purpose: String? = null,
+    val expiryMinutes: String? = null
 ) {
     val isRewardRequest: Boolean
         get() = requestType.equals("REWARD", ignoreCase = true) ||
@@ -562,6 +565,13 @@ class SupabaseClient(
 
         val rawStatusVal = row[config.statusColumn]?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: "pending"
 
+        val templateKey = listOf("template_key", "message_template_key")
+            .firstNotNullOfOrNull { row[it]?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        val purpose = listOf("purpose", "event_type", "otp_type", "action_type", "flow_type", "category")
+            .firstNotNullOfOrNull { row[it]?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        val expiryMinutes = listOf("expiry_minutes", "expires_in_minutes", "otp_expiry_minutes", "ttl_minutes")
+            .firstNotNullOfOrNull { row[it]?.let { v -> normalizeScalar(v) }?.takeIf { s -> s.isNotEmpty() } }
+
         return RemoteOtpRequest(
             remoteId = idVal,
             phoneRaw = phoneVal,
@@ -578,7 +588,10 @@ class SupabaseClient(
             rawStatus = rawStatusVal,
             authFlagAllowed = authFlagOk,
             sourceAppAllowed = sourceAllowed,
-            rawAuthFlag = rawAuthFlagStr
+            rawAuthFlag = rawAuthFlagStr,
+            templateKey = templateKey,
+            purpose = purpose,
+            expiryMinutes = expiryMinutes
         )
     }
 
