@@ -1547,9 +1547,6 @@ fun RealTestSmsDialog(
 
 @Composable
 fun SupabaseSqlGuideDialog(onDismiss: () -> Unit) {
-    val clipboard = LocalClipboardManager.current
-    var copied by remember { mutableStateOf(false) }
-
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -1558,7 +1555,7 @@ fun SupabaseSqlGuideDialog(onDismiss: () -> Unit) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("مخطط جدول Supabase", style = MaterialTheme.typography.titleLarge)
+                Text("مخطط قاعدة البيانات المرجعي", style = MaterialTheme.typography.titleLarge)
                 IconButton(onClick = onDismiss) {
                     Icon(Icons.Default.Close, contentDescription = "إغلاق")
                 }
@@ -1570,29 +1567,11 @@ fun SupabaseSqlGuideDialog(onDismiss: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "أنشئ هذا الجدول في Supabase SQL Editor ليقوم تطبيق «حساب العامل الذكي» بإدراج طلبات OTP بحالة pending، ويستلمها هذا التطبيق تلقائياً:",
+                    text = "تمت إزالة أوامر إنشاء الجداول (SQL DDL) من داخل التطبيق لأسباب أمنية. يمكنك مراجعة المخطط المرجعي الكامل (مع تفعيل RLS وحقول القوالب template_key و template_version ودالة otp_gateway_health) في الملف الخارجي docs/schema.sql داخل المستودع.",
                     style = MaterialTheme.typography.bodySmall
                 )
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                        Text(
-                            text = GatewayViewModel.SUPABASE_SQL_SCHEMA,
-                            modifier = Modifier.padding(12.dp),
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = JetBrainsMonoFamily,
-                                fontSize = 11.sp,
-                                lineHeight = 16.sp
-                            ),
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
                 Text(
-                    text = "تنبيه أمني: لا تضع مفتاح service_role داخل تطبيق Android أبداً. استخدم مفتاح anon العام مع سياسات RLS محدودة لجدول otp_requests فقط، واستخدم دالة Edge Function الآمنة لقراءة المشتركين.",
+                    text = "تنبيه أمني: لا تضع مفتاح service_role داخل تطبيق Android أبداً، ولا تفتح جدول otp_requests للقراءة العامة. استخدم دالة otp-sms-gateway الآمنة مع رمز SMS_GATEWAY_TOKEN فقط.",
                     style = MaterialTheme.typography.bodySmall,
                     color = AmberWarning
                 )
@@ -1600,15 +1579,10 @@ fun SupabaseSqlGuideDialog(onDismiss: () -> Unit) {
         },
         confirmButton = {
             Button(
-                onClick = {
-                    clipboard.setText(AnnotatedString(GatewayViewModel.SUPABASE_SQL_SCHEMA))
-                    copied = true
-                },
+                onClick = onDismiss,
                 modifier = Modifier.height(48.dp)
             ) {
-                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(if (copied) "تم النسخ!" else "نسخ كود SQL")
+                Text("حسناً")
             }
         }
     )
@@ -1616,9 +1590,6 @@ fun SupabaseSqlGuideDialog(onDismiss: () -> Unit) {
 
 @Composable
 fun CoordinationSqlGuideDialog(onDismiss: () -> Unit) {
-    val clipboard = LocalClipboardManager.current
-    var copied by remember { mutableStateOf(false) }
-
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -1639,40 +1610,17 @@ fun CoordinationSqlGuideDialog(onDismiss: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "أنشئ هذه الجداول الاختيارية في Supabase SQL Editor لمزامنة طلبات إلغاء الرسائل التسويقية ومنع إرسال نفس الحملة مرتين عند تشغيل التطبيق على أكثر من جهاز. هذه الجداول منفصلة تماماً ولا تعدّل أو تحذف بيانات profiles أو subscriptions أو subscription_plans:",
+                    text = "تم نقل المخطط الاختياري لجداول التنسيق ومنع التكرار (مع سياسات RLS) إلى الملف المرجعي docs/schema.sql خارج التطبيق. لا ينفّذ التطبيق أي أوامر إنشاء أو تعديل جداول على الخادم.",
                     style = MaterialTheme.typography.bodySmall
                 )
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                        Text(
-                            text = SupabaseClient.COORDINATION_SQL_SCHEMA,
-                            modifier = Modifier.padding(12.dp),
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = JetBrainsMonoFamily,
-                                fontSize = 11.sp,
-                                lineHeight = 16.sp
-                            ),
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
             }
         },
         confirmButton = {
             Button(
-                onClick = {
-                    clipboard.setText(AnnotatedString(SupabaseClient.COORDINATION_SQL_SCHEMA))
-                    copied = true
-                },
+                onClick = onDismiss,
                 modifier = Modifier.height(48.dp)
             ) {
-                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(if (copied) "تم النسخ!" else "نسخ كود SQL")
+                Text("حسناً")
             }
         }
     )
@@ -1707,7 +1655,7 @@ fun EdgeFunctionGuideDialog(onDismiss: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "لإصلاح خطأ (401 / 42501 permission denied for table profiles) دون منح anon صلاحية قراءة الجدول، انشر الدالة الموجودة في المجلد supabase/functions/get-subscribers باستخدام الأوامر التالية:",
+                    text = "لقراءة بيانات المشتركين بأمان دون منح صلاحيات قراءة مباشرة للجدول، انشر الدالة الموجودة في المجلد supabase/functions/get-subscribers باستخدام الأوامر التالية:",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Surface(

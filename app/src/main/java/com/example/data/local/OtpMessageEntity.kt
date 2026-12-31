@@ -60,7 +60,10 @@ data class OtpMessageEntity(
     val externalMessageId: String? = null,
     val attemptId: String? = null,
     val attemptStartedAt: Long? = null,
-    val isUncertainOutcome: Boolean = false
+    val isUncertainOutcome: Boolean = false,
+    val templateKey: String? = null,
+    val templateVersion: Int? = null,
+    val providerMessageId: String? = null
 )
 
 data class MessageCounts(

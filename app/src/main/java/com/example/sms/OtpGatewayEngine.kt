@@ -13,6 +13,7 @@ import com.example.data.local.OtpStatus
 import com.example.data.local.SecretStorage
 import com.example.data.local.SmsMessageType
 import com.example.data.local.SmsSourceQueue
+import com.example.data.remote.GatewayHealthState
 import com.example.data.remote.MessageTemplatesClient
 import com.example.data.remote.RemoteDispatchClaimResult
 import com.example.data.remote.RemoteRewardSmsRequest
@@ -90,6 +91,29 @@ class OtpGatewayEngine(
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
+    private val _gatewayHealth = MutableStateFlow(GatewayHealthState())
+    val gatewayHealth: StateFlow<GatewayHealthState> = _gatewayHealth.asStateFlow()
+
+    private data class ResolvedTemplateMessage(
+        val text: String,
+        val templateKey: String,
+        val templateVersion: Int?
+    )
+
+    suspend fun refreshGatewayHealth(): GatewayHealthState {
+        val config = preferences.configFlow.first()
+        val apiKey = secretStorage.getSupabaseApiKey()
+        val gatewayToken = secretStorage.getGatewayFunctionToken()
+        val health = supabaseClient.fetchGatewayHealth(
+            config = config,
+            apiKey = apiKey,
+            gatewayToken = gatewayToken,
+            checkedAtMillis = clock()
+        )
+        _gatewayHealth.value = health
+        return health
+    }
+
     /**
      * Safe recovery executed on service start/restart even if polling is paused:
      * recovers stale SENDING (>30s) and expired claimed PENDING OTP rows without auto-resending,
@@ -126,6 +150,7 @@ class OtpGatewayEngine(
             var syncedBack = 0
             var fetched = 0
             var dispatchedImmediate = 0
+            val deferredInCycle = mutableSetOf<String>()
             var skippedClaims = 0
             var alreadyProcessed = 0
             var droppedMalformed = 0
@@ -205,6 +230,8 @@ class OtpGatewayEngine(
                             if (insertedId != null && !req.isRewardRequest) {
                                 if (dispatchSingleIfReady(insertedId, config, now, readiness)) {
                                     dispatchedImmediate++
+                                } else {
+                                    deferredInCycle.add(insertedId)
                                 }
                             }
                         }
@@ -343,7 +370,7 @@ class OtpGatewayEngine(
             }
 
             // 4. Dispatch remaining due local messages (OTP retries + Reward + Renewal + Campaign)
-            val dispatched = dispatchedImmediate + processDueQueue(config, now, readiness)
+            val dispatched = dispatchedImmediate + processDueQueue(config, now, readiness, deferredInCycle)
 
             // 5. Sync again if online and any immediate validation/authorization errors occurred
             val extraSyncResult = if (readiness.isOnline) {
@@ -649,6 +676,17 @@ class OtpGatewayEngine(
             is ImmediateDispatchResult.DispatchedToModem -> {
                 Result.success("تم إرسال رسالة التجديد إلى ${subscriber.name} ($normalizedPhone)")
             }
+            is ImmediateDispatchResult.SimNotReady -> {
+                dao.update(
+                    entity.copy(
+                        status = OtpStatus.PENDING,
+                        smsDispatched = false,
+                        lastError = result.reasonArabic,
+                        updatedAt = clock()
+                    )
+                )
+                Result.failure(IllegalStateException(result.reasonArabic))
+            }
             is ImmediateDispatchResult.FailedImmediately -> {
                 dao.update(
                     entity.copy(
@@ -710,6 +748,8 @@ class OtpGatewayEngine(
             ?.replace("\r", "\n")
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
+        var resolvedTemplateKey: String? = req.templateKey?.trim()?.takeIf { it.isNotEmpty() }
+        var resolvedTemplateVersion: Int? = req.templateVersion
         val messageBody = if (isReward) {
             if (!rawOriginalMessage.isNullOrBlank()) {
                 val rewardVars = buildRewardVariableMap(
@@ -755,10 +795,16 @@ class OtpGatewayEngine(
                             createdAt = now,
                             updatedAt = now,
                             messageType = SmsMessageType.REWARD.name,
-                            recipientName = cleanRecipientName
+                            recipientName = cleanRecipientName,
+                            templateKey = resolvedKey,
+                            templateVersion = resolvedTemplateVersion
                         )
                     )
                     return null
+                }.let { tmpl ->
+                    resolvedTemplateKey = tmpl.templateKey
+                    resolvedTemplateVersion = tmpl.templateVersion ?: resolvedTemplateVersion
+                    tmpl.text
                 }
             }
         } else {
@@ -778,7 +824,9 @@ class OtpGatewayEngine(
                         syncedToSupabase = false,
                         createdAt = now,
                         updatedAt = now,
-                        messageType = SmsMessageType.OTP.name
+                        messageType = SmsMessageType.OTP.name,
+                        templateKey = resolvedTemplateKey,
+                        templateVersion = resolvedTemplateVersion
                     )
                 )
                 return null
@@ -792,6 +840,7 @@ class OtpGatewayEngine(
                 }
             }
             if (!rawOriginalMessage.isNullOrBlank()) {
+                // Keep approved DB OTP text strictly single-segment verbatim — never append signatures.
                 ReadyMessageCatalog.renderTemplate(rawOriginalMessage, otpVars)
             } else {
                 // Fail-closed: fetch one of the 3 approved DB OTP keys (OTP_ACTIVATION, OTP_PASSWORD_RESET, OTP_PHONE_VERIFICATION)
@@ -821,10 +870,16 @@ class OtpGatewayEngine(
                             syncedToSupabase = false,
                             createdAt = now,
                             updatedAt = now,
-                            messageType = SmsMessageType.OTP.name
+                            messageType = SmsMessageType.OTP.name,
+                            templateKey = resolvedKey,
+                            templateVersion = resolvedTemplateVersion
                         )
                     )
                     return null
+                }.let { tmpl ->
+                    resolvedTemplateKey = tmpl.templateKey
+                    resolvedTemplateVersion = tmpl.templateVersion ?: resolvedTemplateVersion
+                    tmpl.text
                 }
             }
         }
@@ -909,7 +964,9 @@ class OtpGatewayEngine(
                         createdAt = now,
                         updatedAt = now,
                         messageType = messageType,
-                        recipientName = cleanRecipientName
+                        recipientName = cleanRecipientName,
+                        templateKey = resolvedTemplateKey,
+                        templateVersion = resolvedTemplateVersion
                     )
                 )
                 if (rowId != -1L) localId else null
@@ -982,6 +1039,8 @@ class OtpGatewayEngine(
             rewardReason = req.rewardReason,
             rewardDetails = req.rewardDetails
         )
+        var resolvedRewardTemplateKey: String? = req.templateKey?.trim()?.takeIf { it.isNotEmpty() }
+        var resolvedRewardTemplateVersion: Int? = req.templateVersion
         val builtBody = if (!rawOriginalMessage.isNullOrBlank()) {
             ReadyMessageCatalog.renderTemplate(rawOriginalMessage, rewardVars)
         } else {
@@ -1016,10 +1075,16 @@ class OtpGatewayEngine(
                         createdAt = existing?.createdAt ?: now,
                         updatedAt = now,
                         messageType = resolvedMessageType,
-                        recipientName = cleanRecipientName
+                        recipientName = cleanRecipientName,
+                        templateKey = resolvedKey,
+                        templateVersion = resolvedRewardTemplateVersion
                     )
                 )
                 return
+            }.let { tmpl ->
+                resolvedRewardTemplateKey = tmpl.templateKey
+                resolvedRewardTemplateVersion = tmpl.templateVersion ?: resolvedRewardTemplateVersion
+                tmpl.text
             }
         }
 
@@ -1044,7 +1109,9 @@ class OtpGatewayEngine(
                         createdAt = existing?.createdAt ?: now,
                         updatedAt = now,
                         messageType = resolvedMessageType,
-                        recipientName = cleanRecipientName
+                        recipientName = cleanRecipientName,
+                        templateKey = resolvedRewardTemplateKey,
+                        templateVersion = resolvedRewardTemplateVersion
                     )
                 )
             }
@@ -1072,7 +1139,9 @@ class OtpGatewayEngine(
                         nextRetryAt = null,
                         lastError = null,
                         messageType = resolvedMessageType,
-                        recipientName = cleanRecipientName
+                        recipientName = cleanRecipientName,
+                        templateKey = resolvedRewardTemplateKey,
+                        templateVersion = resolvedRewardTemplateVersion
                     )
                 )
             }
@@ -1105,42 +1174,46 @@ class OtpGatewayEngine(
 
         if (!smsDispatcher.hasSendSmsPermission()) {
             val reason = "صلاحية إرسال الرسائل (SEND_SMS) غير ممنوحة"
-            if (fresh.remoteId != null && fresh.messageType == SmsMessageType.OTP.name) {
-                applyFailure(fresh, reason, isPermanent = false, now = now)
-            } else {
-                dao.update(
-                    fresh.copy(
-                        lastError = reason,
-                        updatedAt = now
-                    )
+            dao.update(
+                fresh.copy(
+                    status = OtpStatus.PENDING,
+                    smsDispatched = false,
+                    lastError = reason,
+                    updatedAt = now
                 )
+            )
+            if (fresh.remoteId != null && fresh.messageType == SmsMessageType.OTP.name) {
+                revertRemoteClaimToPending(fresh, config, reason)
             }
             return false
         }
         if (!readiness.canDispatchSms) {
             val pauseReason = readiness.smsUnavailableReasonArabic
-                ?: "الهاتف غير جاهز للإرسال عبر الشريحة حالياً"
-            if (fresh.remoteId != null && fresh.messageType == SmsMessageType.OTP.name) {
-                applyFailure(fresh, pauseReason, isPermanent = false, now = now)
-            } else {
-                dao.update(
-                    fresh.copy(
-                        lastError = pauseReason,
-                        updatedAt = now
-                    )
+                ?: "لا توجد شريحة SIM جاهزة للإرسال حالياً — أُبقي الطلب معلقاً"
+            dao.update(
+                fresh.copy(
+                    status = OtpStatus.PENDING,
+                    smsDispatched = false,
+                    lastError = pauseReason,
+                    isUncertainOutcome = false,
+                    updatedAt = now
                 )
+            )
+            if (fresh.remoteId != null && fresh.messageType == SmsMessageType.OTP.name) {
+                revertRemoteClaimToPending(fresh, config, pauseReason)
             }
             return false
         }
 
-        val subId = config.selectedSubscriptionId
-        val simLabel = simCardManager.resolveSimLabel(subId)
+        val resolvedSubId = smsDispatcher.resolveReadySubscriptionId(config.selectedSubscriptionId)
+        val effectiveSubId = resolvedSubId ?: config.selectedSubscriptionId
+        val simLabel = simCardManager.resolveSimLabel(effectiveSubId)
         val attemptId = UUID.randomUUID().toString()
         val sendingEntity = fresh.copy(
             status = OtpStatus.SENDING,
             smsDispatched = true,
             lastError = null,
-            simSubscriptionId = subId,
+            simSubscriptionId = effectiveSubId,
             simLabel = simLabel,
             attemptId = attemptId,
             attemptStartedAt = now,
@@ -1155,11 +1228,28 @@ class OtpGatewayEngine(
                 localMessageId = fresh.id,
                 destinationE164 = fresh.phoneNormalized,
                 body = fresh.messageBody,
-                subscriptionId = subId,
+                subscriptionId = effectiveSubId,
                 attemptId = attemptId
             )
         ) {
             is ImmediateDispatchResult.DispatchedToModem -> true
+            is ImmediateDispatchResult.SimNotReady -> {
+                dao.update(
+                    sendingEntity.copy(
+                        status = OtpStatus.PENDING,
+                        smsDispatched = false,
+                        lastError = dispatchResult.reasonArabic,
+                        isUncertainOutcome = false,
+                        attemptId = null,
+                        attemptStartedAt = null,
+                        updatedAt = now
+                    )
+                )
+                if (sendingEntity.remoteId != null && sendingEntity.messageType == SmsMessageType.OTP.name) {
+                    revertRemoteClaimToPending(sendingEntity, config, dispatchResult.reasonArabic)
+                }
+                false
+            }
             is ImmediateDispatchResult.FailedImmediately -> {
                 val isOtp = sendingEntity.messageType == SmsMessageType.OTP.name
                 val definitiveUnsent = dispatchResult.isPermanent ||
@@ -1183,10 +1273,40 @@ class OtpGatewayEngine(
         }
     }
 
+    private suspend fun revertRemoteClaimToPending(
+        entity: OtpMessageEntity,
+        config: GatewayConfig,
+        reason: String
+    ) {
+        val remoteId = entity.remoteId ?: return
+        val apiKey = secretStorage.getSupabaseApiKey()
+        if (config.supabaseUrl.isBlank() || apiKey.isBlank()) return
+        val gatewayToken = secretStorage.getGatewayFunctionToken()
+        val deviceId = preferences.getOrCreateDeviceId()
+        supabaseClient.reportStatus(
+            config = config,
+            apiKey = apiKey,
+            remoteId = remoteId,
+            remoteStatus = "pending",
+            errorMessage = reason,
+            retryCount = entity.retryCount,
+            simLabel = entity.simLabel,
+            sentAtIso = null,
+            gatewayToken = gatewayToken,
+            attemptId = null,
+            isUncertain = false,
+            gatewayId = deviceId.ifBlank { null },
+            templateKey = entity.templateKey,
+            templateVersion = entity.templateVersion,
+            providerMessageId = entity.providerMessageId
+        )
+    }
+
     private suspend fun processDueQueue(
         config: GatewayConfig,
         now: Long,
-        readiness: DeviceReadinessState = readinessProvider.check()
+        readiness: DeviceReadinessState = readinessProvider.check(),
+        skipIds: Set<String> = emptySet()
     ): Int {
         val due = dao.getDueMessages(now, limit = 25)
         if (due.isEmpty()) return 0
@@ -1219,6 +1339,7 @@ class OtpGatewayEngine(
 
         var count = 0
         for ((index, item) in due.withIndex()) {
+            if (item.id in skipIds) continue
             val fresh = dao.getById(item.id) ?: continue
             if (fresh.status == OtpStatus.SENT || fresh.status == OtpStatus.SENDING) continue
             if (fresh.smsDispatched && fresh.status == OtpStatus.PENDING) continue
@@ -1398,13 +1519,39 @@ class OtpGatewayEngine(
             return
         }
         val now = clock()
-        dao.update(
+        val shouldUpgradeToSent = entity.status == OtpStatus.FAILED ||
+            entity.status == OtpStatus.SENDING ||
+            entity.status == OtpStatus.RETRY_WAIT
+        val updatedEntity = if (shouldUpgradeToSent) {
+            // Reconcile late ACTION_SMS_DELIVERED for the same attempt_id:
+            // upgrade uncertain/failed status to SENT and mark unsynced so Supabase updates to 'sent'.
+            entity.copy(
+                status = OtpStatus.SENT,
+                sentAt = entity.sentAt ?: now,
+                deliveredAt = now,
+                lastError = null,
+                isUncertainOutcome = false,
+                nextRetryAt = null,
+                syncedToSupabase = entity.remoteId == null,
+                updatedAt = now
+            )
+        } else {
             entity.copy(
                 deliveredAt = now,
                 isUncertainOutcome = false,
                 updatedAt = now
             )
-        )
+        }
+        dao.update(updatedEntity)
+
+        if (shouldUpgradeToSent && updatedEntity.remoteId != null) {
+            val config = preferences.configFlow.first()
+            val apiKey = secretStorage.getSupabaseApiKey()
+            val gatewayToken = secretStorage.getGatewayFunctionToken()
+            val rewardToken = secretStorage.getRewardGatewayToken()
+            val deviceId = preferences.getOrCreateDeviceId()
+            syncUnsyncedStatuses(config, apiKey, gatewayToken, rewardToken, deviceId)
+        }
     }
 
     private fun isAttemptMatching(
@@ -1481,6 +1628,17 @@ class OtpGatewayEngine(
         ) {
             is ImmediateDispatchResult.DispatchedToModem -> {
                 Result.success("تم إرسال طلب الرسالة التجريبية إلى $validPhone عبر $simLabel")
+            }
+            is ImmediateDispatchResult.SimNotReady -> {
+                dao.update(
+                    entity.copy(
+                        status = OtpStatus.PENDING,
+                        smsDispatched = false,
+                        lastError = result.reasonArabic,
+                        updatedAt = clock()
+                    )
+                )
+                Result.failure(IllegalStateException(result.reasonArabic))
             }
             is ImmediateDispatchResult.FailedImmediately -> {
                 dao.update(
@@ -1685,7 +1843,10 @@ class OtpGatewayEngine(
                     gatewayId = deviceId.ifBlank { null },
                     simLabel = item.simLabel,
                     sentAtIso = sentIso,
-                    nextRetryAtIso = nextRetryIso
+                    nextRetryAtIso = nextRetryIso,
+                    templateKey = item.templateKey,
+                    templateVersion = item.templateVersion,
+                    providerMessageId = item.providerMessageId
                 )
                 if (res.isSuccess) {
                     dao.update(item.copy(syncedToSupabase = true))
@@ -1721,7 +1882,10 @@ class OtpGatewayEngine(
                 gatewayToken = gatewayToken,
                 attemptId = item.attemptId,
                 isUncertain = item.isUncertainOutcome,
-                gatewayId = deviceId.ifBlank { null }
+                gatewayId = deviceId.ifBlank { null },
+                templateKey = item.templateKey,
+                templateVersion = item.templateVersion,
+                providerMessageId = item.providerMessageId
             )
             if (result.isSuccess) {
                 dao.update(item.copy(syncedToSupabase = true))
@@ -1823,7 +1987,7 @@ class OtpGatewayEngine(
         templateKey: String?,
         variables: Map<String, String>,
         missingKeyReason: String
-    ): Result<String> {
+    ): Result<ResolvedTemplateMessage> {
         if (templateKey.isNullOrBlank()) {
             return Result.failure(IllegalStateException(missingKeyReason))
         }
@@ -1864,6 +2028,12 @@ class OtpGatewayEngine(
                 IllegalStateException("نص القالب (${fetched.templateKey}) فارغ بعد تجهيز المتغيرات.")
             )
         }
-        return Result.success(finalText)
+        return Result.success(
+            ResolvedTemplateMessage(
+                text = finalText,
+                templateKey = fetched.templateKey,
+                templateVersion = fetched.templateVersion
+            )
+        )
     }
 }

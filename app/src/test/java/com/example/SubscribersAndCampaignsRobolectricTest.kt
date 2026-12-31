@@ -148,6 +148,7 @@ class SubscribersAndCampaignsRobolectricTest {
             setIsSmsCapable(true)
             setDeviceSmsCapable(true)
         }
+        configureReadyRobolectricSim(context)
 
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
@@ -296,25 +297,29 @@ class SubscribersAndCampaignsRobolectricTest {
     }
 
     @Test
-    fun `error mapping distinguishes 401 permission denied 42501 and Edge Function errors`() {
+    fun `error mapping gives clean Arabic guidance without exposing raw 42501 or HTTP codes`() {
         val client = SupabaseClient()
         val permErr = client.mapHttpError(
             401,
             """{"code":"42501","message":"permission denied for table profiles","hint":"GRANT SELECT ON public.profiles TO anon;"}""",
             "profiles"
         )
-        assertTrue("Expected 42501 in '$permErr'", permErr.contains("42501"))
-        assertTrue("Expected Edge Function guidance in '$permErr'", permErr.contains("Edge Function"))
+        assertFalse("Should NOT expose raw 42501 in '$permErr'", permErr.contains("42501"))
+        assertFalse("Should NOT expose SQL hint in '$permErr'", permErr.contains("GRANT SELECT"))
+        assertTrue("Expected subscribers permission guidance in '$permErr'", permErr.contains("بيانات المشتركين"))
         assertFalse("Should NOT claim invalid API key for 42501", permErr.contains("مفتاح API غير صحيح"))
 
         val notDeployed = client.mapEdgeFunctionError(404, """{"code":"NOT_FOUND"}""", "get-subscribers")
-        assertTrue(notDeployed.contains("404") && notDeployed.contains("get-subscribers"))
+        assertTrue(notDeployed.contains("get-subscribers"))
+        assertFalse(notDeployed.contains("404"))
 
         val badToken = client.mapEdgeFunctionError(401, """{"code":"INVALID_GATEWAY_TOKEN"}""", "get-subscribers")
-        assertTrue(badToken.contains("SMS_GATEWAY_TOKEN") && badToken.contains("401"))
+        assertTrue(badToken.contains("SMS_GATEWAY_TOKEN"))
+        assertFalse(badToken.contains("401"))
 
         val missingSecret = client.mapEdgeFunctionError(500, """{"code":"GATEWAY_TOKEN_NOT_CONFIGURED"}""", "get-subscribers")
-        assertTrue(missingSecret.contains("SMS_GATEWAY_TOKEN") && missingSecret.contains("500"))
+        assertTrue(missingSecret.contains("إعدادات رمز البوابة"))
+        assertFalse(missingSecret.contains("500"))
     }
 
     @Test
@@ -437,15 +442,15 @@ class SubscribersAndCampaignsRobolectricTest {
     }
 
     @Test
-    fun `supabase client reports clear Arabic errors for 400, 401, 403, and 404`() = runTest {
+    fun `supabase client reports clear Arabic errors for 400, 401, 403, and 404 without leaking raw DB codes`() = runTest {
         val cases = listOf(
-            Triple(400, """{"code":"42703","message":"column foo does not exist"}""", "400"),
-            Triple(401, """{"message":"Invalid API key"}""", "401"),
-            Triple(403, """{"code":"42501","message":"permission denied"}""", "403"),
-            Triple(404, """{"code":"PGRST205","message":"table not found"}""", "404")
+            Triple(400, """{"code":"42703","message":"column foo does not exist"}""", "تعذر معالجة"),
+            Triple(401, """{"message":"Invalid API key"}""", "صلاحية الاتصال"),
+            Triple(403, """{"code":"42501","message":"permission denied"}""", "صلاحية"),
+            Triple(404, """{"code":"PGRST205","message":"table not found"}""", "غير متاحة")
         )
 
-        for ((code, body, expectedCode) in cases) {
+        for ((code, body, expectedArabicHint) in cases) {
             val errInterceptor = ThreeTableMockInterceptor(
                 forcedErrorForTable = mapOf("subscriptions" to (code to body))
             )
@@ -459,10 +464,10 @@ class SubscribersAndCampaignsRobolectricTest {
             )
             assertTrue(res.isFailure)
             val msg = res.exceptionOrNull()?.message.orEmpty()
-            assertTrue("Expected code $expectedCode in '$msg'", msg.contains(expectedCode))
-            if (code != 401) {
-                assertTrue("Expected table name subscriptions in '$msg'", msg.contains("subscriptions"))
-            }
+            assertTrue("Expected '$expectedArabicHint' in '$msg'", msg.contains(expectedArabicHint))
+            assertFalse("Raw 42703 must not leak in '$msg'", msg.contains("42703"))
+            assertFalse("Raw 42501 must not leak in '$msg'", msg.contains("42501"))
+            assertFalse("Raw PGRST205 must not leak in '$msg'", msg.contains("PGRST205"))
         }
     }
 
@@ -585,9 +590,7 @@ class SubscribersAndCampaignsRobolectricTest {
         assertEquals(1, summary.dispatchedNowCount)
         assertTrue(summary.usedCrossDeviceLock)
 
-        val smsManager = context.getSystemService(SmsManager::class.java)
-            ?: @Suppress("DEPRECATION") SmsManager.getDefault()
-        val shadowSms: ShadowSmsManager = Shadows.shadowOf(smsManager)
+        val shadowSms: ShadowSmsManager = shadowSmsManagerForSub(context)
         val lastSent = shadowSms.lastSentTextMessageParams
         assertNotNull(lastSent)
         assertEquals("+967771111111", lastSent.destinationAddress)
@@ -721,7 +724,12 @@ class SubscribersAndCampaignsRobolectricTest {
         helper.writableDatabase.close()
 
         val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4)
+            .addMigrations(
+                AppDatabase.MIGRATION_1_2,
+                AppDatabase.MIGRATION_2_3,
+                AppDatabase.MIGRATION_3_4,
+                AppDatabase.MIGRATION_4_5
+            )
             .allowMainThreadQueries()
             .build()
 

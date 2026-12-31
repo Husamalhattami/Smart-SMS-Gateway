@@ -162,6 +162,7 @@ class UnifiedMessageSpecRobolectricTest {
             setIsSmsCapable(true)
             setDeviceSmsCapable(true)
         }
+        configureReadyRobolectricSim(context)
 
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()

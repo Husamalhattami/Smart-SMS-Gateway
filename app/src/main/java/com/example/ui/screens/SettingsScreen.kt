@@ -388,7 +388,7 @@ fun SettingsScreen(
                                     text = if (usingDedicatedOtpEdge) {
                                         "قناة استقبال OTP: دالة «${state.config.otpFunctionName}» المحمية بـ SMS_GATEWAY_TOKEN (مع توافق تلقائي مع ${state.config.edgeFunctionName})."
                                     } else {
-                                        "تنبيه: لم يُحفظ SMS_GATEWAY_TOKEN بعد — أدخله في الحقل أعلاه واضغط «حفظ الإعدادات» ليستخدم التطبيق دالة ${state.config.otpFunctionName} الآمنة بدل anon REST (تفاديًا لخطأ 401 / 42501 أو حجب الصفوف)."
+                                        "تنبيه: لم يُحفظ SMS_GATEWAY_TOKEN بعد — أدخله في الحقل أعلاه واضغط «حفظ الإعدادات» ليستخدم التطبيق دالة ${state.config.otpFunctionName} الآمنة بدل القراءة المباشرة."
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurface

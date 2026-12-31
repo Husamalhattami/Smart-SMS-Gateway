@@ -25,6 +25,7 @@ import com.example.data.local.SmsMessageType
 import com.example.data.local.SmsSourceQueue
 import com.example.util.SmsMessageCategoryResolver
 import com.example.data.local.SupabaseKeySecurity
+import com.example.data.remote.GatewayHealthState
 import com.example.service.GatewayWatchdogJobService
 import com.example.service.OtpGatewayService
 import com.example.sms.SimSlotInfo
@@ -81,7 +82,8 @@ data class GatewayUiState(
     val isTestingRewardConnection: Boolean = false,
     val rewardTestMessage: String? = null,
     val rewardTestSuccess: Boolean? = null,
-    val isSendingTestSms: Boolean = false
+    val isSendingTestSms: Boolean = false,
+    val gatewayHealth: GatewayHealthState = GatewayHealthState()
 )
 
 class GatewayViewModel(application: Application) : AndroidViewModel(application) {
@@ -193,6 +195,8 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
             rewardTestSuccess = _rewardTestSuccess.value,
             isSendingTestSms = sendingTest
         )
+    }.combine(engine.gatewayHealth) { uiState, health ->
+        uiState.copy(gatewayHealth = health)
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
@@ -225,6 +229,13 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
     init {
         refreshEnvironment()
         registerEnvironmentMonitors()
+        refreshGatewayHealth()
+    }
+
+    fun refreshGatewayHealth() {
+        viewModelScope.launch {
+            runCatching { engine.refreshGatewayHealth() }
+        }
     }
 
     private fun registerEnvironmentMonitors() {
@@ -333,7 +344,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                 GatewayWatchdogJobService.schedule(app)
                 OtpGatewayService.start(app)
                 if (state.config.useEdgeFunctionForSubscribers && !secretStorage.hasGatewayFunctionToken()) {
-                    _snackbarEvents.emit("تنبيه: شُغِّلت البوابة لكن SMS_GATEWAY_TOKEN غير محفوظ — أدخله في الإعدادات لمنع خطأ 401 / 42501 عند قراءة otp_requests.")
+                    _snackbarEvents.emit("تنبيه: شُغِّلت البوابة لكن رمز SMS_GATEWAY_TOKEN غير محفوظ — أدخله في الإعدادات لتفعيل الاتصال الآمن.")
                 } else {
                     _snackbarEvents.emit("تم تشغيل بوابة إرسال رموز التحقق")
                 }
@@ -573,43 +584,5 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
 
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
-    }
-
-    companion object {
-        val SUPABASE_SQL_SCHEMA = """
-            -- جدول طلبات الإرسال الموحد (OTP + رسائل المكافآت)
-            -- لا يعدّل تطبيق SMS Gateway الاشتراكات أو المكافآت مطلقاً
-            CREATE TABLE IF NOT EXISTS public.otp_requests (
-              id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-              phone text NOT NULL,
-              otp_code text,
-              message text,
-              request_type text NOT NULL DEFAULT 'otp', -- 'otp' أو 'reward'
-              recipient_name text,
-              reward_type text,
-              reward_value text,
-              reward_reason text,
-              reward_details text,
-              source_app text DEFAULT 'smart_worker',
-              is_authorized boolean NOT NULL DEFAULT false, -- fail-closed: يجب أن يضبط SMS Hook القيمة true صراحةً لطلبات OTP الموثوقة
-              status text NOT NULL DEFAULT 'pending',
-              retry_count integer NOT NULL DEFAULT 0,
-              error_message text,
-              gateway_id text,
-              sim_info text,
-              attempt_id text,
-              is_uncertain boolean NOT NULL DEFAULT false,
-              idempotency_key text,
-              created_at timestamptz NOT NULL DEFAULT now(),
-              sent_at timestamptz
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_otp_requests_status_created
-              ON public.otp_requests (status, created_at ASC);
-
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_otp_requests_idempotency_key
-              ON public.otp_requests (idempotency_key)
-              WHERE idempotency_key IS NOT NULL;
-        """.trimIndent()
     }
 }

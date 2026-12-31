@@ -234,6 +234,15 @@ Deno.serve(async (req: Request) => {
       if (typeof body["externalMessageId"] === "string" && body["externalMessageId"].trim()) {
         payload["external_message_id"] = body["externalMessageId"].trim().slice(0, 120);
       }
+      if (typeof body["providerMessageId"] === "string" && body["providerMessageId"].trim()) {
+        payload["provider_message_id"] = body["providerMessageId"].trim().slice(0, 120);
+      }
+      if (typeof body["templateKey"] === "string" && body["templateKey"].trim()) {
+        payload["template_key"] = body["templateKey"].trim().slice(0, 80);
+      }
+      if (typeof body["templateVersion"] === "number" && Number.isFinite(body["templateVersion"])) {
+        payload["template_version"] = Math.max(0, Math.trunc(body["templateVersion"]));
+      }
       if (typeof body["gatewayId"] === "string" && body["gatewayId"].trim()) {
         payload["gateway_id"] = body["gatewayId"].trim().slice(0, 64);
       }

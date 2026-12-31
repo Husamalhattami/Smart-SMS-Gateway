@@ -126,6 +126,7 @@ class OtpGatewayEngineRobolectricTest {
             setIsSmsCapable(true)
             setDeviceSmsCapable(true)
         }
+        configureReadyRobolectricSim(context)
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()
@@ -171,9 +172,7 @@ class OtpGatewayEngineRobolectricTest {
         assertEquals("dispatch failed: ${inserted?.lastError}", 1, cycle1.dispatchedCount)
 
         // Verify Android SmsManager received the real normalized Yemeni destination and Arabic body
-        val smsManager = context.getSystemService(SmsManager::class.java)
-            ?: @Suppress("DEPRECATION") SmsManager.getDefault()
-        val shadowSms: ShadowSmsManager = Shadows.shadowOf(smsManager)
+        val shadowSms: ShadowSmsManager = shadowSmsManagerForSub(context)
         val lastSent = shadowSms.lastSentTextMessageParams
         assertNotNull(lastSent)
         assertEquals("+967771234567", lastSent.destinationAddress)
@@ -368,8 +367,9 @@ class OtpGatewayEngineRobolectricTest {
         val cycle = testEngine.runCycle()
         assertEquals(0, cycle.fetchedCount)
         assertNotNull("claim error must be surfaced", cycle.error)
-        assertTrue(cycle.error!!.contains("42501"))
-        assertTrue(prefs.configFlow.first().lastSyncError!!.contains("42501"))
+        assertTrue(cycle.error!!.contains("صلاحية") || cycle.error!!.contains("SMS_GATEWAY_TOKEN"))
+        assertFalse("Raw 42501 must not leak to user UI", cycle.error!!.contains("42501"))
+        assertFalse("Raw 42501 must not leak to persisted error", prefs.configFlow.first().lastSyncError!!.contains("42501"))
     }
 
     @Test
@@ -771,7 +771,8 @@ class OtpGatewayEngineRobolectricTest {
         val cycle = testEngine.runCycle()
         assertFalse("Must NOT fall back to anon REST on 401", restCalled)
         assertNotNull(cycle.error)
-        assertTrue(cycle.error!!.contains("401"))
+        assertFalse("Must NOT leak raw 401 HTTP code", cycle.error!!.contains("401"))
+        assertTrue(cycle.error!!.contains("رمز"))
     }
 
     @Test

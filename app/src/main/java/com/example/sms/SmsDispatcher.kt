@@ -8,16 +8,21 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.telephony.SmsManager
+import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import com.example.util.PhoneNumberNormalizer
 
 sealed class ImmediateDispatchResult {
     data object DispatchedToModem : ImmediateDispatchResult()
+    data class SimNotReady(val reasonArabic: String) : ImmediateDispatchResult()
     data class FailedImmediately(val reasonArabic: String, val isPermanent: Boolean) : ImmediateDispatchResult()
 }
 
 interface SmsDispatcher {
     fun hasSendSmsPermission(): Boolean
+    fun resolveReadySubscriptionId(requestedSubId: Int): Int? =
+        requestedSubId.takeIf { it != SubscriptionManager.INVALID_SUBSCRIPTION_ID && it >= 0 }
     fun sendSms(
         localMessageId: String,
         destinationE164: String,
@@ -66,7 +71,14 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
         }
 
         return try {
-            val smsManager = resolveSmsManager(subscriptionId)
+            val activeSubId = resolveReadySubscriptionId(subscriptionId)
+                ?: return ImmediateDispatchResult.SimNotReady(
+                    reasonArabic = "لا توجد شريحة SIM نشطة وجاهزة ومتصلة بالشبكة للإرسال حالياً — أُبقي الطلب معلقاً"
+                )
+            val smsManager = resolveSmsManagerForActiveSubscription(activeSubId)
+                ?: return ImmediateDispatchResult.SimNotReady(
+                    reasonArabic = "تعذر تهيئة مدير الرسائل للشريحة النشطة حالياً — أُبقي الطلب معلقاً"
+                )
             val isBasicAscii = formattedBody.all { it.code < 128 }
             val singleSegmentMax = if (isBasicAscii) 160 else 70
             val parts = if (formattedBody.length <= singleSegmentMax) {
@@ -213,38 +225,53 @@ class AndroidSmsDispatcher(private val context: Context) : SmsDispatcher {
         return chunks
     }
 
-    @Suppress("DEPRECATION")
-    private fun resolveSmsManager(subscriptionId: Int): SmsManager {
-        val effectiveSubId = resolveValidSubscriptionId(subscriptionId)
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val base = context.getSystemService(SmsManager::class.java)
-                ?: SmsManager.getDefault()
-            if (effectiveSubId != -1) base.createForSubscriptionId(effectiveSubId) else base
-        } else {
-            if (effectiveSubId != -1) {
-                SmsManager.getSmsManagerForSubscriptionId(effectiveSubId)
-            } else {
-                SmsManager.getDefault()
-            }
-        }
-    }
-
-    private fun resolveValidSubscriptionId(requestedSubId: Int): Int {
-        if (requestedSubId == -1) return -1
+    override fun resolveReadySubscriptionId(requestedSubId: Int): Int? {
         val hasPhoneState = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.READ_PHONE_STATE
         ) == PackageManager.PERMISSION_GRANTED
-        if (!hasPhoneState) return requestedSubId
-        return runCatching {
-            val subMgr = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE)
-                as? android.telephony.SubscriptionManager
-            val active = subMgr?.activeSubscriptionInfoList
-            when {
-                active.isNullOrEmpty() -> requestedSubId
-                active.any { it.subscriptionId == requestedSubId } -> requestedSubId
-                else -> active.first().subscriptionId
+        if (!hasPhoneState) {
+            return null
+        }
+
+        val subMgr = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE)
+            as? SubscriptionManager ?: return null
+        val tm = context.getSystemService(Context.TELEPHONY_SERVICE)
+            as? TelephonyManager ?: return null
+
+        val activeList = runCatching { subMgr.activeSubscriptionInfoList.orEmpty() }
+            .getOrDefault(emptyList())
+        if (activeList.isEmpty()) return null
+
+        val orderedCandidates = buildList {
+            if (requestedSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID && requestedSubId >= 0) {
+                activeList.firstOrNull { it.subscriptionId == requestedSubId }?.let(::add)
             }
-        }.getOrDefault(requestedSubId)
+            addAll(activeList.filter { info -> none { it.subscriptionId == info.subscriptionId } })
+        }
+
+        for (candidate in orderedCandidates) {
+            val subId = candidate.subscriptionId
+            val ready = runCatching {
+                val subTm = tm.createForSubscriptionId(subId)
+                subTm.simState == TelephonyManager.SIM_STATE_READY &&
+                    !subTm.networkOperator.isNullOrBlank()
+            }.getOrDefault(false)
+            if (ready) return subId
+        }
+        return null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveSmsManagerForActiveSubscription(activeSubId: Int): SmsManager? {
+        if (activeSubId == SubscriptionManager.INVALID_SUBSCRIPTION_ID || activeSubId < 0) {
+            return null
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            context.getSystemService(SmsManager::class.java)
+                ?.createForSubscriptionId(activeSubId)
+        } else {
+            SmsManager.getSmsManagerForSubscriptionId(activeSubId)
+        }
     }
 }

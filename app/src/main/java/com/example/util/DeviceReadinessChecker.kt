@@ -68,12 +68,18 @@ class DeviceReadinessChecker(private val context: Context) : ReadinessProvider {
             Manifest.permission.READ_PHONE_STATE
         ) == PackageManager.PERMISSION_GRANTED
 
-        // Check active subscriptions first so dual-SIM phones with an active SIM in slot 2
-        // (and empty slot 1) are not falsely reported as having no SIM.
-        val hasActiveSub = if (hasPhoneState) {
+        // Check active subscriptions per-subId on dual-SIM phones so both SIM_STATE_READY and
+        // a registered networkOperator are verified on the actual active SIM slot(s).
+        val hasActiveSubReady = if (hasPhoneState && tm != null) {
             runCatching {
                 val subMgr = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
-                subMgr?.activeSubscriptionInfoList?.isNotEmpty() == true
+                val activeList = subMgr?.activeSubscriptionInfoList.orEmpty()
+                activeList.any { info ->
+                    val subTm = tm.createForSubscriptionId(info.subscriptionId)
+                    val subSimReady = subTm.simState == TelephonyManager.SIM_STATE_READY
+                    val subOperatorReady = !subTm.networkOperator.isNullOrBlank()
+                    subSimReady && subOperatorReady
+                }
             }.getOrDefault(false)
         } else {
             false
@@ -81,9 +87,13 @@ class DeviceReadinessChecker(private val context: Context) : ReadinessProvider {
 
         val simState = runCatching { tm?.simState ?: TelephonyManager.SIM_STATE_UNKNOWN }
             .getOrDefault(TelephonyManager.SIM_STATE_UNKNOWN)
-        val hasActiveSim = hasActiveSub ||
-            simState == TelephonyManager.SIM_STATE_READY ||
-            (simState == TelephonyManager.SIM_STATE_UNKNOWN && !hasPhoneState)
+        val hasNetworkOperator = runCatching { !tm?.networkOperator.isNullOrBlank() }
+            .getOrDefault(false)
+        val hasActiveSim = if (hasPhoneState) {
+            hasActiveSubReady
+        } else {
+            simState == TelephonyManager.SIM_STATE_READY && hasNetworkOperator
+        }
 
         val hasSendSms = ContextCompat.checkSelfPermission(
             context,

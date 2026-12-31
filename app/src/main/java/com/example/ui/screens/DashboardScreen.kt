@@ -20,6 +20,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.MonitorHeart
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Button
@@ -27,6 +29,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -39,6 +42,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.remote.GatewayHealthState
 import com.example.ui.GatewayUiState
 import com.example.ui.components.GatewayHeroBanner
 import com.example.ui.components.OtpMessageCard
@@ -63,12 +67,18 @@ fun DashboardScreen(
     onRequestBatteryExemption: () -> Unit,
     onRetryMessage: (id: String, allowUncertainRetry: Boolean) -> Unit,
     onDeleteMessage: (String) -> Unit,
+    onRefreshGatewayHealth: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val activeSim = state.sims
         .firstOrNull { it.subscriptionId == state.config.selectedSubscriptionId }
+        ?: state.sims.firstOrNull()
     val activeSimLabel = activeSim?.formattedTitle
-        ?: if (state.config.selectedSubscriptionId == -1) "الشريحة الافتراضية" else "شريحة #${state.config.selectedSubscriptionId}"
+        ?: if (state.config.selectedSubscriptionId == -1) {
+            if (state.permissions.hasReadPhoneState) "لا توجد شريحة نشطة" else "بانتظار صلاحية الشريحة"
+        } else {
+            "شريحة #${state.config.selectedSubscriptionId}"
+        }
 
     val recentMessages = state.messages.take(5)
 
@@ -112,6 +122,14 @@ fun DashboardScreen(
 
                 // 3. إحصائيات الرسائل (matches reference 4-tile card #3)
                 StatsBentoRow(counts = state.counts)
+
+                // 4. صحة طابور الخادم (otp_gateway_health RPC — polled every 60s)
+                if (state.config.supabaseUrl.isNotBlank() && state.hasStoredApiKey) {
+                    GatewayServerHealthCard(
+                        health = state.gatewayHealth,
+                        onRefresh = onRefreshGatewayHealth
+                    )
+                }
 
                 // Conditional readiness / offline warning
                 val readinessIssue = state.readiness.offlineReasonArabic
@@ -366,6 +384,135 @@ fun DashboardScreen(
                     modifier = Modifier.widthIn(max = 680.dp)
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun GatewayServerHealthCard(
+    health: GatewayHealthState,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("gateway_server_health_card"),
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.85f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(
+                        color = GatewayTeal.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.MonitorHeart,
+                                contentDescription = null,
+                                tint = GatewayTeal,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Column {
+                        Text(
+                            text = "صحة طابور الخادم",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (health.isAvailable) "تحديث تلقائي كل 60 ثانية" else (health.errorArabic ?: "بانتظار أول قراءة"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onRefresh,
+                    modifier = Modifier.testTag("refresh_gateway_health_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "تحديث صحة طابور الخادم",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                HealthMetricTile(
+                    label = "معلّق",
+                    value = if (health.isAvailable) health.pendingCount.toString() else "—",
+                    accentColor = GatewayAmber,
+                    modifier = Modifier.weight(1f)
+                )
+                HealthMetricTile(
+                    label = "قيد المعالجة",
+                    value = if (health.isAvailable) health.processingCount.toString() else "—",
+                    accentColor = GatewayPurple,
+                    modifier = Modifier.weight(1f)
+                )
+                HealthMetricTile(
+                    label = "عالق",
+                    value = if (health.isAvailable) health.stuckProcessingCount.toString() else "—",
+                    accentColor = if (health.stuckProcessingCount > 0) MaterialTheme.colorScheme.error else GatewayTeal,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HealthMetricTile(
+    label: String,
+    value: String,
+    accentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        color = accentColor.copy(alpha = 0.1f),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.3f))
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = accentColor
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

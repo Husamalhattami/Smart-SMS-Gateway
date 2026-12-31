@@ -128,6 +128,7 @@ class OtpCentralTemplatePassthroughTest {
             setIsSmsCapable(true)
             setDeviceSmsCapable(true)
         }
+        configureReadyRobolectricSim(context)
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()
@@ -171,9 +172,7 @@ class OtpCentralTemplatePassthroughTest {
     }
 
     private fun lastSmsDispatchedText(): String {
-        val smsManager = context.getSystemService(SmsManager::class.java)
-            ?: @Suppress("DEPRECATION") SmsManager.getDefault()
-        val shadow = Shadows.shadowOf(smsManager)
+        val shadow = shadowSmsManagerForSub(context)
         val multipart = shadow.lastSentMultipartTextMessageParams
         if (multipart != null) {
             return multipart.parts.joinToString(separator = "")

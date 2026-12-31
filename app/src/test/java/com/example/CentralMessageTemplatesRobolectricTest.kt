@@ -77,6 +77,7 @@ class CentralMessageTemplatesRobolectricTest {
             setIsSmsCapable(true)
             setDeviceSmsCapable(true)
         }
+        configureReadyRobolectricSim(context)
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()
@@ -230,14 +231,16 @@ class CentralMessageTemplatesRobolectricTest {
         }.build())
         val rlsRes = rlsClient.fetchTemplates(cfg, "anon")
         assertTrue(rlsRes.isFailure)
-        assertTrue(rlsRes.exceptionOrNull()!!.message!!.contains("RLS"))
+        assertTrue(rlsRes.exceptionOrNull()!!.message!!.contains("تعذر الوصول"))
+        assertFalse(rlsRes.exceptionOrNull()!!.message!!.contains("403"))
 
         val notFoundClient = MessageTemplatesClient(OkHttpClient.Builder().addInterceptor { chain ->
             jsonResponse(chain.request(), 404, """{"message":"not found"}""")
         }.build())
         val notFoundRes = notFoundClient.fetchTemplates(cfg, "anon")
         assertTrue(notFoundRes.isFailure)
-        assertTrue(notFoundRes.exceptionOrNull()!!.message!!.contains("404"))
+        assertTrue(notFoundRes.exceptionOrNull()!!.message!!.contains("غير متاحة"))
+        assertFalse(notFoundRes.exceptionOrNull()!!.message!!.contains("404"))
 
         val emptyClient = MessageTemplatesClient(OkHttpClient.Builder().addInterceptor { chain ->
             jsonResponse(chain.request(), 200, "[]")

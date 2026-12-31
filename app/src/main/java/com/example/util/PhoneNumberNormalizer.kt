@@ -156,12 +156,17 @@ object PhoneNumberNormalizer {
             else -> return ""
         }
         var rendered = source
+            .replace("{{OTP_CODE}}", otpCode)
+            .replace("{{otp_code}}", otpCode)
+            .replace("{{code}}", otpCode)
             .replace("{OTP_CODE}", otpCode)
             .replace("{otp_code}", otpCode)
             .replace("{code}", otpCode)
         val cleanExpiry = expiryMinutes?.trim().orEmpty()
         if (cleanExpiry.isNotEmpty()) {
             rendered = rendered
+                .replace("{{EXPIRY_MINUTES}}", cleanExpiry)
+                .replace("{{expiry_minutes}}", cleanExpiry)
                 .replace("{EXPIRY_MINUTES}", cleanExpiry)
                 .replace("{expiry_minutes}", cleanExpiry)
         }

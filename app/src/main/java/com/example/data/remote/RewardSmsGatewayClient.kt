@@ -2,6 +2,7 @@ package com.example.data.remote
 
 import com.example.data.local.GatewayConfig
 import com.example.data.local.SupabaseKeySecurity
+import com.example.util.SafeLog
 import com.squareup.moshi.JsonAdapter
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
@@ -36,7 +37,8 @@ data class RemoteRewardSmsRequest(
     val sourceAllowed: Boolean = false,
     val remoteRetryCount: Int = 0,
     val maxRetries: Int = 3,
-    val templateKey: String? = null
+    val templateKey: String? = null,
+    val templateVersion: Int? = null
 ) {
     /**
      * Unique internal tracking ID generated locally by Smart SMS Gateway.
@@ -173,7 +175,10 @@ class RewardSmsGatewayClient(
         gatewayId: String?,
         simLabel: String?,
         sentAtIso: String?,
-        nextRetryAtIso: String?
+        nextRetryAtIso: String?,
+        templateKey: String? = null,
+        templateVersion: Int? = null,
+        providerMessageId: String? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         validateConfig(config, anonApiKey, rewardToken)?.let {
             return@withContext Result.failure(IllegalArgumentException(it))
@@ -185,6 +190,9 @@ class RewardSmsGatewayClient(
             put("retryCount", retryCount.coerceAtLeast(0))
             put("errorMessage", errorMessage)
             if (!externalMessageId.isNullOrBlank()) put("externalMessageId", externalMessageId)
+            if (!providerMessageId.isNullOrBlank()) put("providerMessageId", providerMessageId)
+            if (!templateKey.isNullOrBlank()) put("templateKey", templateKey)
+            if (templateVersion != null) put("templateVersion", templateVersion)
             if (!gatewayId.isNullOrBlank()) put("gatewayId", gatewayId)
             if (!simLabel.isNullOrBlank()) put("simLabel", simLabel)
             if (!sentAtIso.isNullOrBlank()) put("sentAtIso", sentAtIso)
@@ -236,6 +244,14 @@ class RewardSmsGatewayClient(
 
         val templateKey = listOf("template_key", "message_template_key")
             .firstNotNullOfOrNull { row[it]?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        val templateVersion = listOf("template_version", "version")
+            .firstNotNullOfOrNull { key ->
+                when (val raw = row[key]) {
+                    is Number -> raw.toInt()
+                    is String -> raw.trim().toIntOrNull()
+                    else -> null
+                }
+            }
 
         return RemoteRewardSmsRequest(
             id = id,
@@ -254,7 +270,8 @@ class RewardSmsGatewayClient(
             sourceAllowed = sourceAllowed,
             remoteRetryCount = remoteRetries,
             maxRetries = maxRetries,
-            templateKey = templateKey
+            templateKey = templateKey,
+            templateVersion = templateVersion
         )
     }
 
@@ -290,7 +307,14 @@ class RewardSmsGatewayClient(
             okHttpClient.newCall(request).execute().use { response ->
                 val respStr = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    throw IllegalStateException(mapFunctionError(response.code, respStr, fnName))
+                    val parsedErr = runCatching { mapAdapter.fromJson(respStr) }.getOrNull()
+                    val errCode = parsedErr?.get("code")?.toString()?.trim()
+                    throw RemoteApiException(
+                        message = mapFunctionError(response.code, respStr, fnName),
+                        httpCode = response.code,
+                        errorCode = errCode,
+                        rawBody = respStr
+                    )
                 }
                 mapAdapter.fromJson(respStr) ?: emptyMap()
             }
@@ -300,23 +324,19 @@ class RewardSmsGatewayClient(
     private fun mapFunctionError(code: Int, body: String, fnName: String): String {
         val parsed = runCatching { mapAdapter.fromJson(body) }.getOrNull()
         val errCode = parsed?.get("code")?.toString()?.trim().orEmpty()
-        val errMsg = parsed?.get("message")?.toString()?.trim().orEmpty()
-        val details = parsed?.get("details")?.toString()?.trim().orEmpty()
-        val suffix = listOfNotNull(
-            errCode.takeIf { it.isNotBlank() },
-            errMsg.takeIf { it.isNotBlank() },
-            details.takeIf { it.isNotBlank() }
-        ).joinToString(" — ").take(180).let { if (it.isNotBlank()) "\nالتفاصيل: $it" else "" }
+        SafeLog.w("RewardGatewayClient", "Function '$fnName' failed: HTTP $code code=$errCode body=${body.take(240)}")
 
         return when {
             code == 404 ->
-                "دالة «$fnName» غير منشورة بعد في Supabase (404): انشر دالة reward-sms-gateway يدوياً بعد مراجعة المخطط.$suffix"
+                "خدمة رسائل المكافآت غير متاحة حالياً — يرجى التحقق من نشر الدالة ثم إعادة المحاولة."
             code == 401 ->
-                "رمز REWARD_SMS_GATEWAY_TOKEN غير صحيح أو مفقود (401).$suffix"
+                "فشل التحقق من رمز بوابة المكافآت — يرجى التأكد من صحة الرمز في الإعدادات ثم إعادة المحاولة."
             code == 500 && errCode == "GATEWAY_TOKEN_NOT_CONFIGURED" ->
-                "سر REWARD_SMS_GATEWAY_TOKEN غير مضبوط على خادم Supabase (500).$suffix"
+                "إعدادات رمز بوابة المكافآت غير مكتملة على الخادم — يرجى مراجعة الإعدادات ثم إعادة المحاولة."
+            code in 500..599 ->
+                "حدث خطأ مؤقت في خدمة المكافآت — يرجى إعادة المحاولة."
             else ->
-                "خطأ اتصال بدالة «$fnName» ($code).$suffix"
+                "تعذر الاتصال بخدمة رسائل المكافآت حالياً — يرجى إعادة المحاولة."
         }
     }
 

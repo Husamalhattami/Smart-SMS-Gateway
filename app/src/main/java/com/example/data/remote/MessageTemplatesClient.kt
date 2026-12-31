@@ -3,6 +3,7 @@ package com.example.data.remote
 import com.example.data.local.GatewayConfig
 import com.example.data.templates.ReadyMessageTemplate
 import com.example.data.templates.ReadyTemplateCategory
+import com.example.util.SafeLog
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import kotlinx.coroutines.Dispatchers
@@ -24,7 +25,8 @@ data class CentralMessageTemplate(
     val requiredVars: List<String>,
     val optionalVars: List<String>,
     val channel: String,
-    val isActive: Boolean
+    val isActive: Boolean,
+    val templateVersion: Int? = null
 ) {
     val isSmsAllowed: Boolean
         get() = MessageTemplatesClient.isSmsChannel(channel)
@@ -96,27 +98,47 @@ class MessageTemplatesClient(
             )
         }
 
-        val firstAttempt = executeSelect(
+        val columns = mutableListOf(
+            "template_key",
+            "title_ar",
+            "category",
+            "body_template",
+            "required_vars",
+            "optional_vars",
+            "channel",
+            "is_active",
+            "template_version"
+        )
+        var result = executeSelect(
             baseHttpUrl = baseHttpUrl,
             apiKey = cleanKey,
-            selectColumns = "template_key,title_ar,category,body_template,required_vars,optional_vars,channel,is_active"
+            selectColumns = columns.joinToString(",")
         )
-        val result = if (firstAttempt.isFailure) {
-            val msg = firstAttempt.exceptionOrNull()?.message.orEmpty()
-            if (msg.contains("is_active", ignoreCase = true) ||
-                msg.contains("PGRST204", ignoreCase = true) ||
-                msg.contains("42703", ignoreCase = true)
-            ) {
-                executeSelect(
-                    baseHttpUrl = baseHttpUrl,
-                    apiKey = cleanKey,
-                    selectColumns = "template_key,title_ar,category,body_template,required_vars,optional_vars,channel"
-                )
-            } else {
-                firstAttempt
+        repeat(2) {
+            if (result.isFailure && isMissingTemplateColumn(result.exceptionOrNull())) {
+                val err = result.exceptionOrNull()
+                val raw = (err as? RemoteApiException)?.rawBody ?: err?.message.orEmpty()
+                val removedAny = buildList {
+                    if (raw.contains("is_active", ignoreCase = true) && columns.remove("is_active")) {
+                        add("is_active")
+                    }
+                    if (raw.contains("template_version", ignoreCase = true) && columns.remove("template_version")) {
+                        add("template_version")
+                    }
+                }.isNotEmpty()
+                val dropped = if (removedAny) {
+                    true
+                } else {
+                    columns.remove("template_version") || columns.remove("is_active")
+                }
+                if (dropped) {
+                    result = executeSelect(
+                        baseHttpUrl = baseHttpUrl,
+                        apiKey = cleanKey,
+                        selectColumns = columns.joinToString(",")
+                    )
+                }
             }
-        } else {
-            firstAttempt
         }
 
         result.mapCatching { list ->
@@ -173,7 +195,11 @@ class MessageTemplatesClient(
             okHttpClient.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    throw IllegalStateException(mapHttpError(response.code, body))
+                    throw RemoteApiException(
+                        message = mapHttpError(response.code, body),
+                        httpCode = response.code,
+                        rawBody = body
+                    )
                 }
                 val rows = listAdapter.fromJson(body).orEmpty()
                 rows.mapNotNull(::parseRow).filter { it.isActive }
@@ -204,6 +230,11 @@ class MessageTemplatesClient(
             is Number -> flag.toInt() != 0
             else -> true
         }
+        val version = when (val rawVer = row["template_version"] ?: row["version"]) {
+            is Number -> rawVer.toInt()
+            is String -> rawVer.trim().toIntOrNull()
+            else -> null
+        }
         return CentralMessageTemplate(
             templateKey = key,
             titleAr = title,
@@ -212,7 +243,8 @@ class MessageTemplatesClient(
             requiredVars = required,
             optionalVars = optional,
             channel = channel,
-            isActive = active
+            isActive = active,
+            templateVersion = version
         )
     }
 
@@ -232,26 +264,38 @@ class MessageTemplatesClient(
         }
     }
 
+    private fun isMissingTemplateColumn(error: Throwable?): Boolean {
+        val raw = (error as? RemoteApiException)?.rawBody ?: error?.message.orEmpty()
+        return raw.contains("is_active", ignoreCase = true) ||
+            raw.contains("template_version", ignoreCase = true) ||
+            raw.contains("PGRST204", ignoreCase = true) ||
+            raw.contains("42703", ignoreCase = true)
+    }
+
     private fun mapHttpError(code: Int, body: String): String {
-        val detail = body.take(180).trim()
+        SafeLog.w("MessageTemplates", "Templates request failed: HTTP $code body=${body.take(240)}")
         return when (code) {
             401, 403 ->
-                "تم رفض قراءة جدول public.message_templates (HTTP $code): تحقق من مفتاح anon أو سياسة RLS للقراءة (SELECT)."
+                "تعذر الوصول إلى قوالب الرسائل حالياً — تحقق من إعدادات الاتصال والصلاحيات ثم أعد المحاولة."
             404 ->
-                "جدول public.message_templates غير موجود أو غير معرّض عبر API (HTTP 404)."
+                "خدمة قوالب الرسائل غير متاحة حالياً — يرجى المحاولة لاحقاً أو مراجعة إعدادات الخادم."
+            in 500..599 ->
+                "حدث خطأ مؤقت في الخادم أثناء تحميل قوالب الرسائل — يرجى إعادة المحاولة."
             else ->
-                "فشل تحميل القوالب من Supabase (HTTP $code)${if (detail.isNotBlank()) ": $detail" else ""}"
+                "تعذر تحميل قوالب الرسائل حالياً — يرجى إعادة المحاولة."
         }
     }
 
     private fun mapNetworkError(t: Throwable): Throwable {
+        if (t is RemoteApiException) return t
+        SafeLog.w("MessageTemplates", "Templates network error: ${t.javaClass.simpleName}: ${t.message}")
         return when (t) {
             is UnknownHostException ->
-                IllegalStateException("لا يمكن الوصول إلى Supabase لتحميل القوالب — تحقق من اتصال الإنترنت أو الرابط.")
+                IllegalStateException("لا يمكن الوصول إلى الخادم لتحميل القوالب — تحقق من اتصال الإنترنت أو الرابط.")
             is SocketTimeoutException ->
-                IllegalStateException("انتهت مهلة الاتصال بـ Supabase أثناء تحميل القوالب.")
+                IllegalStateException("انتهت مهلة الاتصال أثناء تحميل القوالب — يرجى إعادة المحاولة.")
             is IOException ->
-                IllegalStateException("تعذر الاتصال بقاعدة البيانات لتحميل القوالب: ${t.message ?: "خطأ شبكة"}")
+                IllegalStateException("تعذر الاتصال بقاعدة البيانات لتحميل القوالب — يرجى المحاولة مجدداً.")
             else -> t
         }
     }

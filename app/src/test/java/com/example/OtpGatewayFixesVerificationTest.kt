@@ -16,13 +16,18 @@ import com.example.data.local.GatewayPreferences
 import com.example.data.local.SecretStorage
 import com.example.data.remote.RewardSmsGatewayClient
 import com.example.data.remote.SupabaseClient
+import com.example.data.templates.ReadyMessageCatalog
+import com.example.data.templates.ReadyMessageTemplate
+import com.example.data.templates.ReadyTemplateCategory
 import com.example.service.OtpGatewayService
 import com.example.sms.ImmediateDispatchResult
 import com.example.sms.OtpGatewayEngine
 import com.example.sms.SimCardManager
 import com.example.sms.SmsDispatcher
+import com.example.ui.findUnprocessedPlaceholders
 import com.example.util.DeviceReadinessChecker
 import com.example.util.DeviceReadinessState
+import com.example.util.PhoneNumberNormalizer
 import com.example.util.ReadinessProvider
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -70,18 +75,20 @@ class OtpGatewayFixesVerificationTest {
     }
 
     @Test
-    fun mapHttpError_42501_givesTableSpecificArabicMessageForOtpRequestsAndProfiles() {
+    fun mapHttpError_42501_givesCleanArabicMessageWithoutRawErrorCodes() {
         val client = SupabaseClient()
         val body = """{"code":"42501","message":"permission denied for table otp_requests"}"""
 
         val otpErr = client.mapHttpError(401, body, "otp_requests")
         assertTrue(otpErr.contains("otp_requests"))
         assertTrue(otpErr.contains("SMS_GATEWAY_TOKEN"))
-        assertTrue(otpErr.contains("otp-sms-gateway"))
+        assertFalse("Should not leak raw 42501 to users", otpErr.contains("42501"))
+        assertFalse("Should not leak raw permission denied", otpErr.contains("permission denied"))
         assertFalse("Should not mention subscribers for otp_requests", otpErr.contains("بيانات المشتركين"))
 
         val profileErr = client.mapHttpError(401, body, "profiles")
         assertTrue(profileErr.contains("بيانات المشتركين"))
+        assertFalse("Should not leak raw 42501 to users", profileErr.contains("42501"))
     }
 
     @Test
@@ -371,5 +378,58 @@ class OtpGatewayFixesVerificationTest {
         val state = checker.check()
         assertFalse(state.hasActiveSim)
         assertFalse(state.canDispatchSms)
+    }
+
+    @Test
+    fun readyMessageCatalog_rendersConditionalMustacheBlocksAndDoubleBracesCleanly() {
+        val templateBody = "⚠️ نحيطك علمًا بانتهاء صلاحية اشتراكك{{?PLAN_NAME}} في باقة ({{PLAN_NAME}}){{/PLAN_NAME}}.\n📅 تاريخ الانتهاء: {{END_DATE}}"
+        val template = ReadyMessageTemplate(
+            id = "SUB_EXPIRED",
+            name = "انتهاء الاشتراك",
+            category = ReadyTemplateCategory.SUBSCRIPTIONS,
+            body = templateBody,
+            requiredVars = listOf("END_DATE"),
+            optionalVars = listOf("PLAN_NAME")
+        )
+
+        // Placeholder extraction must NOT leak ?PLAN_NAME or /PLAN_NAME
+        assertEquals(listOf("PLAN_NAME", "END_DATE"), ReadyMessageCatalog.extractPlaceholders(templateBody))
+
+        // With optional PLAN_NAME provided
+        val withPlan = ReadyMessageCatalog.renderAndValidate(
+            template = template,
+            values = mapOf("PLAN_NAME" to "الشهريه", "END_DATE" to "2027/01/20")
+        )
+        assertTrue(withPlan.isValidForSend)
+        assertEquals(
+            "⚠️ نحيطك علمًا بانتهاء صلاحية اشتراكك في باقة (الشهريه).\n📅 تاريخ الانتهاء: 2027/01/20",
+            withPlan.renderedText
+        )
+        assertTrue(findUnprocessedPlaceholders(withPlan.renderedText).isEmpty())
+
+        // Without optional PLAN_NAME (block omitted cleanly)
+        val withoutPlan = ReadyMessageCatalog.renderAndValidate(
+            template = template,
+            values = mapOf("END_DATE" to "2027/01/20")
+        )
+        assertTrue(withoutPlan.isValidForSend)
+        assertEquals(
+            "⚠️ نحيطك علمًا بانتهاء صلاحية اشتراكك.\n📅 تاريخ الانتهاء: 2027/01/20",
+            withoutPlan.renderedText
+        )
+        assertTrue(findUnprocessedPlaceholders(withoutPlan.renderedText).isEmpty())
+    }
+
+    @Test
+    fun buildMessageBody_replacesDoubleBraceOtpAndExpiryWithoutOuterBraces() {
+        val rendered = PhoneNumberNormalizer.buildMessageBody(
+            template = "",
+            otpCode = "482910",
+            customMessage = "رمز التحقق الخاص بك هو {{OTP_CODE}} وصالح لمدة {{EXPIRY_MINUTES}} دقائق",
+            expiryMinutes = "5"
+        )
+        assertEquals("رمز التحقق الخاص بك هو 482910 وصالح لمدة 5 دقائق", rendered)
+        assertFalse(rendered.contains("{"))
+        assertFalse(rendered.contains("}"))
     }
 }

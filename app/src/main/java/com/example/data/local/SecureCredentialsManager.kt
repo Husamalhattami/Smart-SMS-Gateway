@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.example.util.SafeLog
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
@@ -134,7 +135,9 @@ class AndroidKeystoreSecretStorage(context: Context) : SecretStorage {
                 GCMParameterSpec(128, iv)
             )
             String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            SafeLog.w(TAG, "Keystore decryption failed for entry '$cipherKey'; clearing corrupted secret prefs", e)
+            prefs.edit().remove(cipherKey).remove(ivKey).apply()
             ""
         }
     }
@@ -162,6 +165,7 @@ class AndroidKeystoreSecretStorage(context: Context) : SecretStorage {
     }
 
     companion object {
+        private const val TAG = "SecureCredentials"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "otp_gateway_supabase_key_v1"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"

@@ -437,7 +437,8 @@ fun OtpGatewayRootScreen(
                             onRetryMessage = { id, allowUncertain ->
                                 viewModel.retryMessage(id, allowUncertainRetry = allowUncertain)
                             },
-                            onDeleteMessage = viewModel::deleteMessage
+                            onDeleteMessage = viewModel::deleteMessage,
+                            onRefreshGatewayHealth = viewModel::refreshGatewayHealth
                         )
 
                         AppTab.SUBSCRIBERS -> SubscribersScreen(

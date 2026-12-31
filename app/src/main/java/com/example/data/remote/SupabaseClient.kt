@@ -2,6 +2,7 @@ package com.example.data.remote
 
 import com.example.data.local.GatewayConfig
 import com.example.data.local.SupabaseKeySecurity
+import com.example.util.SafeLog
 import com.squareup.moshi.JsonAdapter
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
@@ -39,6 +40,7 @@ data class RemoteOtpRequest(
     val sourceAppAllowed: Boolean = true,
     val rawAuthFlag: String? = null,
     val templateKey: String? = null,
+    val templateVersion: Int? = null,
     val purpose: String? = null,
     val expiryMinutes: String? = null
 ) {
@@ -48,6 +50,26 @@ data class RemoteOtpRequest(
             !rewardType.isNullOrBlank() ||
             !rewardValue.isNullOrBlank()
 }
+
+/**
+ * Internal API exception carrying raw HTTP/PostgREST metadata solely for retry/fallback
+ * decisions and sanitized Logcat logging — NEVER shown verbatim to end users.
+ */
+class RemoteApiException(
+    override val message: String,
+    val httpCode: Int = 0,
+    val errorCode: String? = null,
+    val rawBody: String = ""
+) : IllegalStateException(message)
+
+data class GatewayHealthState(
+    val pendingCount: Int = 0,
+    val processingCount: Int = 0,
+    val stuckProcessingCount: Int = 0,
+    val checkedAtMillis: Long? = null,
+    val isAvailable: Boolean = false,
+    val errorArabic: String? = null
+)
 
 sealed class RemoteDispatchClaimResult {
     data object Claimed : RemoteDispatchClaimResult()
@@ -269,7 +291,11 @@ class SupabaseClient(
                 okHttpClient.newCall(request).execute().use { response ->
                     val errBody = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
-                        throw IllegalStateException(mapHttpError(response.code, errBody, config.tableName))
+                        throw RemoteApiException(
+                            message = mapHttpError(response.code, errBody, config.tableName),
+                            httpCode = response.code,
+                            rawBody = errBody
+                        )
                     }
                     val pendingCheck = fetchPendingViaRestWithMeta(config, apiKey, 5)
                     val pendingNote = pendingCheck.getOrNull()?.let { meta ->
@@ -429,8 +455,7 @@ class SupabaseClient(
         val firstRows = if (lowerAttempt.isSuccess) {
             lowerAttempt
         } else {
-            val msg = lowerAttempt.exceptionOrNull()?.message.orEmpty()
-            if (isMissingColumnError(msg, "created_at")) {
+            if (isMissingColumnError(lowerAttempt.exceptionOrNull(), "created_at")) {
                 queryPendingRowsRest(
                     config = config,
                     apiKey = apiKey,
@@ -490,7 +515,11 @@ class SupabaseClient(
             okHttpClient.newCall(request).execute().use { response ->
                 val bodyStr = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    throw IllegalStateException(mapHttpError(response.code, bodyStr, config.tableName))
+                    throw RemoteApiException(
+                        message = mapHttpError(response.code, bodyStr, config.tableName),
+                        httpCode = response.code,
+                        rawBody = bodyStr
+                    )
                 }
                 val rows = listAdapter.fromJson(bodyStr).orEmpty()
                 val parsed = rows.mapNotNull { parseRemoteRequestRow(it, config) }
@@ -567,6 +596,14 @@ class SupabaseClient(
 
         val templateKey = listOf("template_key", "message_template_key")
             .firstNotNullOfOrNull { row[it]?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        val templateVersion = listOf("template_version", "version")
+            .firstNotNullOfOrNull { key ->
+                when (val raw = row[key]) {
+                    is Number -> raw.toInt()
+                    is String -> raw.trim().toIntOrNull()
+                    else -> null
+                }
+            }
         val purpose = listOf("purpose", "event_type", "otp_type", "action_type", "flow_type", "category")
             .firstNotNullOfOrNull { row[it]?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
         val expiryMinutes = listOf("expiry_minutes", "expires_in_minutes", "otp_expiry_minutes", "ttl_minutes")
@@ -590,6 +627,7 @@ class SupabaseClient(
             sourceAppAllowed = sourceAllowed,
             rawAuthFlag = rawAuthFlagStr,
             templateKey = templateKey,
+            templateVersion = templateVersion,
             purpose = purpose,
             expiryMinutes = expiryMinutes
         )
@@ -693,8 +731,7 @@ class SupabaseClient(
         if (firstAttempt.isSuccess) {
             return@withContext Result.success(firstAttempt.getOrDefault(false))
         }
-        val err = firstAttempt.exceptionOrNull()?.message.orEmpty()
-        if (isMissingColumnError(err, "gateway_id")) {
+        if (isMissingColumnError(firstAttempt.exceptionOrNull(), "gateway_id")) {
             return@withContext patchRow(
                 config = config,
                 apiKey = apiKey,
@@ -719,10 +756,15 @@ class SupabaseClient(
         gatewayToken: String = "",
         attemptId: String? = null,
         isUncertain: Boolean = false,
-        gatewayId: String? = null
+        gatewayId: String? = null,
+        templateKey: String? = null,
+        templateVersion: Int? = null,
+        providerMessageId: String? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val cleanToken = gatewayToken.trim()
         val cleanGatewayId = gatewayId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanTemplateKey = templateKey?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanProviderMsgId = providerMessageId?.trim()?.takeIf { it.isNotEmpty() }
         if (config.useEdgeFunctionForSubscribers && cleanToken.isNotBlank() &&
             !SupabaseKeySecurity.isServiceRoleKey(apiKey) && !SupabaseKeySecurity.isServiceRoleKey(cleanToken)
         ) {
@@ -745,6 +787,9 @@ class SupabaseClient(
                     if (cleanGatewayId != null) put("gatewayId", cleanGatewayId)
                     if (!attemptId.isNullOrBlank()) put("attemptId", attemptId)
                     if (isUncertain) put("isUncertain", true)
+                    if (cleanTemplateKey != null) put("templateKey", cleanTemplateKey)
+                    if (templateVersion != null) put("templateVersion", templateVersion)
+                    if (cleanProviderMsgId != null) put("providerMessageId", cleanProviderMsgId)
                 }
             )
             if (dedicatedReport.isSuccess) {
@@ -807,6 +852,9 @@ class SupabaseClient(
             if (cleanGatewayId != null) put("gateway_id", cleanGatewayId)
             if (!attemptId.isNullOrBlank()) put("attempt_id", attemptId)
             if (isUncertain) put("is_uncertain", true)
+            if (cleanTemplateKey != null) put("template_key", cleanTemplateKey)
+            if (templateVersion != null) put("template_version", templateVersion)
+            if (cleanProviderMsgId != null) put("provider_message_id", cleanProviderMsgId)
         }
         val firstAttempt = patchRow(
             config = config,
@@ -821,17 +869,22 @@ class SupabaseClient(
             } else {
                 Result.failure(
                     IllegalStateException(
-                        "لم يتم تحديث حالة الطلب ($remoteId) في «${config.tableName}» (أعاد Supabase 0 صفوف): تحقق من صلاحية UPDATE في سياسة RLS أو مطابقة المعرّف."
+                        "لم يتم تحديث حالة الطلب ($remoteId) في «${config.tableName}» (أعاد الخادم 0 صفوف): تحقق من صلاحيات التحديث أو مطابقة المعرّف."
                     )
                 )
             }
         }
-        val firstErr = firstAttempt.exceptionOrNull()?.message.orEmpty()
-        val hasMissingColCode = firstErr.contains("PGRST204", ignoreCase = true) ||
-            firstErr.contains("42703", ignoreCase = true) ||
-            firstErr.contains("does not exist", ignoreCase = true)
-        val optionalCols = listOf("attempt_id", "is_uncertain", "gateway_id", "sim_info", "retry_count", "error_message", "sent_at")
-        val offendingCols = optionalCols.filter { firstErr.contains(it, ignoreCase = true) }.toSet()
+        val firstErrRaw = (firstAttempt.exceptionOrNull() as? RemoteApiException)?.rawBody
+            ?: firstAttempt.exceptionOrNull()?.message.orEmpty()
+        val hasMissingColCode = firstErrRaw.contains("PGRST204", ignoreCase = true) ||
+            firstErrRaw.contains("42703", ignoreCase = true) ||
+            firstErrRaw.contains("does not exist", ignoreCase = true)
+        val optionalCols = listOf(
+            "provider_message_id", "template_version", "template_key",
+            "attempt_id", "is_uncertain", "gateway_id", "sim_info",
+            "retry_count", "error_message", "sent_at"
+        )
+        val offendingCols = optionalCols.filter { firstErrRaw.contains(it, ignoreCase = true) }.toSet()
         if (!hasMissingColCode && offendingCols.isEmpty()) {
             return@withContext Result.failure(firstAttempt.exceptionOrNull()!!)
         }
@@ -883,6 +936,12 @@ class SupabaseClient(
     }
 
     private fun shouldFallbackFromEdgeToRest(error: Throwable?): Boolean {
+        if (error is RemoteApiException) {
+            return error.httpCode == 404 ||
+                error.errorCode.equals("UNKNOWN_ACTION", ignoreCase = true) ||
+                error.rawBody.contains("UNKNOWN_ACTION", ignoreCase = true) ||
+                error.rawBody.contains("Unsupported action", ignoreCase = true)
+        }
         val msg = error?.message.orEmpty()
         return msg.contains("(404)") ||
             msg.contains("غير منشورة بعد", ignoreCase = true) ||
@@ -890,10 +949,124 @@ class SupabaseClient(
             msg.contains("Unsupported action", ignoreCase = true)
     }
 
-    private fun isMissingColumnError(message: String, columnName: String): Boolean {
-        return message.contains(columnName, ignoreCase = true) ||
-            message.contains("PGRST204", ignoreCase = true) ||
-            message.contains("42703", ignoreCase = true)
+    private fun isMissingColumnError(error: Throwable?, columnName: String): Boolean {
+        val raw = (error as? RemoteApiException)?.rawBody ?: error?.message.orEmpty()
+        return raw.contains(columnName, ignoreCase = true) ||
+            raw.contains("PGRST204", ignoreCase = true) ||
+            raw.contains("42703", ignoreCase = true)
+    }
+
+    /**
+     * Calls `public.otp_gateway_health()` RPC (and falls back to `otp-sms-gateway` `action: "health"`
+     * when the RPC is not exposed to anon and a gateway token is configured).
+     */
+    suspend fun fetchGatewayHealth(
+        config: GatewayConfig,
+        apiKey: String,
+        gatewayToken: String = "",
+        checkedAtMillis: Long = System.currentTimeMillis()
+    ): GatewayHealthState = withContext(Dispatchers.IO) {
+        val baseUrl = config.supabaseUrl.trim().trimEnd('/').toHttpUrlOrNull()
+        if (baseUrl == null || apiKey.isBlank() || SupabaseKeySecurity.isServiceRoleKey(apiKey)) {
+            return@withContext GatewayHealthState(
+                checkedAtMillis = checkedAtMillis,
+                isAvailable = false,
+                errorArabic = "إعدادات الاتصال غير مكتملة"
+            )
+        }
+
+        val rpcUrl = baseUrl.newBuilder()
+            .addPathSegment("rest")
+            .addPathSegment("v1")
+            .addPathSegment("rpc")
+            .addPathSegment("otp_gateway_health")
+            .build()
+
+        val rpcReq = Request.Builder()
+            .url(rpcUrl)
+            .post("{}".toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .header("apikey", apiKey)
+            .header("Authorization", "Bearer $apiKey")
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .build()
+
+        val rpcResult = runCatching {
+            okHttpClient.newCall(rpcReq).execute().use { response ->
+                val respStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw RemoteApiException(
+                        message = mapHttpError(response.code, respStr, "otp_gateway_health"),
+                        httpCode = response.code,
+                        rawBody = respStr
+                    )
+                }
+                parseGatewayHealthJson(respStr, checkedAtMillis)
+            }
+        }
+        if (rpcResult.isSuccess) {
+            return@withContext rpcResult.getOrThrow()
+        }
+
+        val cleanToken = gatewayToken.trim()
+        if (cleanToken.isNotBlank() && !SupabaseKeySecurity.isServiceRoleKey(cleanToken)) {
+            val otpFnName = config.otpFunctionName.trim().ifBlank { GatewayConfig.DEFAULT_OTP_FUNCTION_NAME }
+            val edgeHealth = callEdgeFunction(
+                config = config,
+                anonApiKey = apiKey,
+                gatewayToken = cleanToken,
+                fnName = otpFnName,
+                payload = mapOf(
+                    "action" to "health",
+                    "tableName" to config.tableName,
+                    "statusCol" to config.statusColumn
+                )
+            )
+            if (edgeHealth.isSuccess) {
+                val json = edgeHealth.getOrThrow()
+                return@withContext GatewayHealthState(
+                    pendingCount = parseCountField(json["pending"] ?: json["pendingAuthorizedCount"]),
+                    processingCount = parseCountField(json["processing"] ?: json["processingCount"]),
+                    stuckProcessingCount = parseCountField(json["stuck_processing"] ?: json["stuckProcessingCount"]),
+                    checkedAtMillis = checkedAtMillis,
+                    isAvailable = true
+                )
+            }
+        }
+
+        GatewayHealthState(
+            checkedAtMillis = checkedAtMillis,
+            isAvailable = false,
+            errorArabic = "تعذر تحديث حالة طابور الخادم حالياً"
+        )
+    }
+
+    internal fun parseGatewayHealthJson(rawJson: String, checkedAtMillis: Long): GatewayHealthState {
+        val trimmed = rawJson.trim()
+        val obj: Map<String, Any?> = when {
+            trimmed.startsWith("[") -> {
+                listAdapter.fromJson(trimmed)?.firstOrNull().orEmpty()
+            }
+            trimmed.startsWith("{") -> {
+                mapAdapter.fromJson(trimmed).orEmpty()
+            }
+            else -> emptyMap()
+        }
+        return GatewayHealthState(
+            pendingCount = parseCountField(obj["pending"] ?: obj["pending_count"] ?: obj["pendingAuthorizedCount"]),
+            processingCount = parseCountField(obj["processing"] ?: obj["processing_count"] ?: obj["processingCount"]),
+            stuckProcessingCount = parseCountField(
+                obj["stuck_processing"] ?: obj["stuck_processing_count"] ?: obj["stuckProcessingCount"]
+            ),
+            checkedAtMillis = checkedAtMillis,
+            isAvailable = obj.isNotEmpty()
+        )
+    }
+
+    private fun parseCountField(raw: Any?): Int = when (raw) {
+        is Number -> raw.toInt().coerceAtLeast(0)
+        is String -> raw.trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+        else -> 0
     }
 
     private fun patchRow(
@@ -933,7 +1106,11 @@ class SupabaseClient(
             okHttpClient.newCall(request).execute().use { response ->
                 val respStr = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    throw IllegalStateException(mapHttpError(response.code, respStr, config.tableName))
+                    throw RemoteApiException(
+                        message = mapHttpError(response.code, respStr, config.tableName),
+                        httpCode = response.code,
+                        rawBody = respStr
+                    )
                 }
                 val rows = listAdapter.fromJson(respStr).orEmpty()
                 rows.isNotEmpty()
@@ -1131,7 +1308,14 @@ class SupabaseClient(
             okHttpClient.newCall(request).execute().use { response ->
                 val respStr = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    throw IllegalStateException(mapEdgeFunctionError(response.code, respStr, fnName))
+                    val parsedErr = runCatching { mapAdapter.fromJson(respStr) }.getOrNull()
+                    val errCode = parsedErr?.get("code")?.toString()?.trim()
+                    throw RemoteApiException(
+                        message = mapEdgeFunctionError(response.code, respStr, fnName),
+                        httpCode = response.code,
+                        errorCode = errCode,
+                        rawBody = respStr
+                    )
                 }
                 mapAdapter.fromJson(respStr) ?: emptyMap()
             }
@@ -1174,7 +1358,11 @@ class SupabaseClient(
                 okHttpClient.newCall(request).execute().use { response ->
                     val bodyStr = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
-                        throw IllegalStateException(mapHttpError(response.code, bodyStr, tableName))
+                        throw RemoteApiException(
+                            message = mapHttpError(response.code, bodyStr, tableName),
+                            httpCode = response.code,
+                            rawBody = bodyStr
+                        )
                     }
                     val pageRows = listAdapter.fromJson(bodyStr).orEmpty()
                     collected.addAll(pageRows)
@@ -1583,79 +1771,73 @@ class SupabaseClient(
     fun mapEdgeFunctionError(code: Int, body: String, functionName: String): String {
         val parsed = runCatching { mapAdapter.fromJson(body) }.getOrNull()
         val errCode = parsed?.get("code")?.toString()?.trim().orEmpty()
-        val errMsg = parsed?.get("message")?.toString()?.trim().orEmpty()
-        val details = parsed?.get("details")?.toString()?.trim().orEmpty()
-        val detailLine = listOfNotNull(
-            errCode.takeIf { it.isNotBlank() },
-            errMsg.takeIf { it.isNotBlank() },
-            details.takeIf { it.isNotBlank() }
-        ).joinToString(" — ").take(200)
-        val suffix = if (detailLine.isNotBlank()) "\nالتفاصيل: $detailLine" else ""
+        SafeLog.w("SupabaseClient", "Edge function '$functionName' failed: HTTP $code code=$errCode body=${body.take(240)}")
 
         return when {
             code == 404 ->
-                "دالة Edge Function «$functionName» غير منشورة بعد في Supabase (404): يرجى نشر الدالة من دليل النشر في الإعدادات. لا تمنح anon صلاحية قراءة profiles.$suffix"
+                "خدمة البوابة غير متاحة حالياً — يرجى التحقق من نشر دالة «$functionName» ثم إعادة المحاولة."
             code == 401 && errCode == "INVALID_GATEWAY_TOKEN" ->
-                "رمز بوابة المشتركين (SMS_GATEWAY_TOKEN) غير مطابق أو مفقود (401): تحقق من مطابقة الرمز في الإعدادات مع سر الخادم في Supabase.$suffix"
+                "فشل التحقق من رمز البوابة — تأكد من مطابقة رمز SMS_GATEWAY_TOKEN في الإعدادات مع الخادم."
             (code == 401 || code == 403) &&
                 (errCode == "42501" || body.contains("42501") || body.contains("permission denied", ignoreCase = true)) ->
-                "تم رفض صلاحية قراءة الجدول من قاعدة البيانات ($code / 42501): تأكد من استخدام Edge Function مع SUPABASE_SERVICE_ROLE_KEY على الخادم فقط.$suffix"
+                "تم رفض الوصول إلى البيانات بسبب الصلاحيات — يرجى مراجعة إعدادات الخادم الآمن وإعادة المحاولة."
             code == 401 ->
-                "غير مصرح باستدعاء دالة «$functionName» (401): تحقق من مفتاح anon العام ورمز SMS_GATEWAY_TOKEN.$suffix"
+                "غير مصرح بالاتصال بالخدمة حالياً — تحقق من مفتاح الاتصال ورمز البوابة ثم أعد المحاولة."
             code == 403 ->
-                "تم رفض الوصول إلى دالة «$functionName» (403): تحقق من صلاحيات الدالة وإعداداتها في Supabase.$suffix"
+                "تم رفض الوصول إلى الخدمة حالياً — تحقق من صلاحيات الإعدادات ثم أعد المحاولة."
             code == 500 && errCode == "GATEWAY_TOKEN_NOT_CONFIGURED" ->
-                "سر SMS_GATEWAY_TOKEN غير مضبوط على خادم Supabase (500): نفّذ أمر supabase secrets set ثم أعد المحاولة.$suffix"
+                "إعدادات رمز البوابة غير مكتملة على الخادم — يرجى إكمال التهيئة ثم إعادة المحاولة."
             code == 500 && errCode == "SERVER_MISCONFIGURED" ->
-                "إعدادات الخادم داخل Edge Function غير مكتملة (500): تأكد من توفر SUPABASE_URL و SUPABASE_SERVICE_ROLE_KEY على الخادم.$suffix"
+                "إعدادات الخادم غير مكتملة حالياً — يرجى مراجعة تهيئة الخدمة ثم إعادة المحاولة."
             code in 500..599 ->
-                "خطأ مؤقت في دالة «$functionName» ($code).$suffix"
+                "حدث خطأ مؤقت في الخادم — يرجى إعادة المحاولة لاحقاً."
             else ->
-                "تعذر الاتصال بدالة «$functionName» ($code).$suffix"
+                "تعذر الاتصال بالخدمة حالياً — يرجى إعادة المحاولة."
         }
     }
 
     fun mapHttpError(code: Int, body: String, tableName: String? = null): String {
-        val target = tableName?.let { "«$it»" } ?: "الجدول المطلوب"
-        val detail = extractPostgrestDetail(body)
-        val detailSuffix = if (detail.isNotBlank()) "\nالتفاصيل: $detail" else ""
+        val target = tableName?.let { "«$it»" } ?: "البيانات المطلوبة"
         val isPermissionDenied = body.contains("42501") ||
             body.contains("permission denied", ignoreCase = true)
+        SafeLog.w("SupabaseClient", "REST error on '$tableName': HTTP $code body=${body.take(240)}")
 
         return when {
             isPermissionDenied -> {
                 val lowerTable = tableName?.lowercase(Locale.ROOT).orEmpty()
                 if (lowerTable == "profiles" || lowerTable == "subscriptions" || lowerTable == "subscription_plans") {
-                    "تم رفض صلاحية قراءة $target ($code / 42501): لا يُسمح لدور anon بقراءة بيانات المشتركين مباشرة. استخدم دالة Edge Function الآمنة من الإعدادات دون منح anon صلاحية القراءة.$detailSuffix"
+                    "لا تتوفر صلاحية لقراءة بيانات المشتركين مباشرة — تأكد من تفعيل الاتصال الآمن عبر الخادم وحفظ رمز البوابة."
                 } else {
-                    "تم رفض صلاحية الوصول إلى جدول $target ($code / 42501): لا يُسمح لدور anon بقراءة أو تعديل طلبات التحقق مباشرة. أدخل واحفظ SMS_GATEWAY_TOKEN في إعدادات اتصال Supabase لاستخدام دالة otp-sms-gateway الآمنة دون منح anon صلاحية القراءة.$detailSuffix"
+                    "لا تتوفر صلاحية للوصول إلى $target مباشرة — تأكد من حفظ رمز SMS_GATEWAY_TOKEN لاستخدام البوابة الآمنة ثم أعد المحاولة."
                 }
             }
             code == 400 ->
-                "طلب غير صالح من Supabase عند قراءة $target (400): تحقق من أسماء الأعمدة أو صيغة الاستعلام.$detailSuffix"
+                "تعذر معالجة طلب قراءة $target — يرجى التحقق من صحة الإعدادات ثم إعادة المحاولة."
             code == 401 ->
-                "غير مصرح بالاتصال بـ Supabase (401): مفتاح API غير صحيح أو منتهي الصلاحية.$detailSuffix"
+                "فشل التحقق من صلاحية الاتصال — تحقق من مفتاح API في الإعدادات ثم أعد المحاولة."
             code == 403 ->
-                "تم رفض الوصول إلى $target (403): تحقق من صلاحيات RLS أو استخدم دالة Edge Function الآمنة.$detailSuffix"
+                "تم رفض الوصول إلى $target بسبب الصلاحيات — يرجى مراجعة إعدادات الخادم الآمن."
             code == 404 ->
-                "الجدول $target غير موجود في Supabase (404): تأكد من وجود الجدول في مخطط public ومطابقة اسمه في الإعدادات.$detailSuffix"
+                "الخدمة أو البيانات المطلوبة ($target) غير متاحة حالياً — يرجى التحقق من الإعدادات."
             code in 500..599 ->
-                "خطأ مؤقت في خادم Supabase ($code) أثناء قراءة $target.$detailSuffix"
+                "حدث خطأ مؤقت في الخادم أثناء الاتصال — يرجى إعادة المحاولة لاحقاً."
             else ->
-                "خطأ اتصال Supabase ($code) عند قراءة $target.$detailSuffix"
+                "تعذر الاتصال بالخادم حالياً — يرجى إعادة المحاولة."
         }
     }
 
     private fun mapNetworkException(t: Throwable): Throwable {
+        if (t is RemoteApiException) return t
+        SafeLog.w("SupabaseClient", "Network error: ${t.javaClass.simpleName}: ${t.message}")
         return when (t) {
             is UnknownHostException ->
-                IllegalStateException("تعذر الوصول إلى خادم Supabase: تحقق من اتصال الإنترنت وصحة الرابط")
+                IllegalStateException("تعذر الوصول إلى الخادم: تحقق من اتصال الإنترنت وصحة الرابط")
             is SocketTimeoutException ->
-                IllegalStateException("انتهت مهلة الاتصال بخادم Supabase: حاول مجدداً")
+                IllegalStateException("انتهت مهلة الاتصال بالخادم: حاول مجدداً")
             is ConnectException ->
-                IllegalStateException("تعذر إنشاء اتصال بخادم Supabase")
+                IllegalStateException("تعذر إنشاء اتصال بالخادم")
             is SSLException ->
-                IllegalStateException("فشل التحقق من شهادة الأمان (HTTPS) لخادم Supabase")
+                IllegalStateException("فشل التحقق من شهادة الأمان (HTTPS) للخادم")
             else -> t
         }
     }
@@ -1691,32 +1873,6 @@ class SupabaseClient(
             }
             return cleaned.takeIf { it.isNotEmpty() }
         }
-
-        val COORDINATION_SQL_SCHEMA = """
-            -- جداول مساعدة اختيارية لمنع التكرار وإلغاء الرسائل التسويقية عبر أكثر من جهاز
-            -- لا تعدّل أو تحذف جداول profiles أو subscriptions أو subscription_plans
-
-            CREATE TABLE IF NOT EXISTS public.sms_opt_outs (
-              phone_normalized text PRIMARY KEY,
-              subscriber_name text,
-              reason text,
-              created_at timestamptz NOT NULL DEFAULT now()
-            );
-
-            CREATE TABLE IF NOT EXISTS public.sms_campaign_dispatches (
-              dispatch_key text PRIMARY KEY,
-              campaign_id text NOT NULL,
-              phone_normalized text NOT NULL,
-              subscriber_id text,
-              gateway_id text,
-              status text NOT NULL DEFAULT 'claimed',
-              error_message text,
-              created_at timestamptz NOT NULL DEFAULT now()
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_sms_dispatches_campaign_phone
-              ON public.sms_campaign_dispatches (campaign_id, phone_normalized);
-        """.trimIndent()
 
         val EDGE_FUNCTION_DEPLOY_COMMANDS = """
             supabase login

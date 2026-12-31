@@ -115,6 +115,9 @@ private class CountingDispatcher(
 
     override fun hasSendSmsPermission(): Boolean = allowPermission && delegate.hasSendSmsPermission()
 
+    override fun resolveReadySubscriptionId(requestedSubId: Int): Int? =
+        delegate.resolveReadySubscriptionId(requestedSubId)
+
     override fun sendSms(
         localMessageId: String,
         destinationE164: String,
@@ -154,6 +157,7 @@ class OtpProcessingRecoveryRobolectricTest {
             setIsSmsCapable(true)
             setDeviceSmsCapable(true)
         }
+        configureReadyRobolectricSim(context)
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()

@@ -42,6 +42,7 @@ class OtpGatewayService : Service() {
     private var countsObserverJob: Job? = null
     private var wakeSignal = CompletableDeferred<Unit>()
     private var networkCallbackRegistered = false
+    private var lastHealthCheckAtMillis = 0L
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -179,6 +180,11 @@ class OtpGatewayService : Service() {
                 }
 
                 runCycleWithWakeLock(app)
+                val nowAfterCycle = System.currentTimeMillis()
+                if (nowAfterCycle - lastHealthCheckAtMillis >= HEALTH_POLL_INTERVAL_MS) {
+                    lastHealthCheckAtMillis = nowAfterCycle
+                    runCatching { app.engine.refreshGatewayHealth() }
+                }
                 val latestConfig = app.preferences.configFlow.first()
                 val dao = app.database.otpMessageDao()
                 val counts = dao.getCountsSnapshot()
@@ -312,6 +318,7 @@ class OtpGatewayService : Service() {
         const val ACTION_STOP = "com.example.action.STOP_GATEWAY"
         const val ACTION_SYNC_NOW = "com.example.action.SYNC_NOW"
         private const val CYCLE_WAKELOCK_TIMEOUT_MS = 25_000L
+        internal const val HEALTH_POLL_INTERVAL_MS = 60_000L
 
         fun postAlertNotification(context: Context, title: String, body: String) {
             val nm = context.getSystemService(NotificationManager::class.java) ?: return

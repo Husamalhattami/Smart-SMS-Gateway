@@ -151,6 +151,7 @@ class RewardGatewayRobolectricTest {
             setIsSmsCapable(true)
             setDeviceSmsCapable(true)
         }
+        configureReadyRobolectricSim(context)
 
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
@@ -235,9 +236,7 @@ class RewardGatewayRobolectricTest {
         assertTrue("Missing reward reason in: $body", body.contains("تجديد الاشتراك مبكراً"))
         assertTrue("Missing reward details in: $body", body.contains("صالح لمدة 30 يوماً"))
 
-        val smsManager = context.getSystemService(SmsManager::class.java)
-            ?: @Suppress("DEPRECATION") SmsManager.getDefault()
-        val shadowSms: ShadowSmsManager = Shadows.shadowOf(smsManager)
+        val shadowSms: ShadowSmsManager = shadowSmsManagerForSub(context)
         val singleParams = shadowSms.lastSentTextMessageParams
         val multiParams = shadowSms.lastSentMultipartTextMessageParams
         val destination = singleParams?.destinationAddress ?: multiParams?.destinationAddress

@@ -427,6 +427,15 @@ class ReadyMessageSender(
                     ReadySendAttemptOutcome.SubmittedToModem(accepted)
                 }
 
+                is ImmediateDispatchResult.SimNotReady -> {
+                    // Nothing was handed to the modem; keep the tracker clean and allow immediate retry once SIM is ready.
+                    if (lastSubmittedFingerprint == fingerprint) {
+                        lastSubmittedFingerprint = null
+                    }
+                    ManualSmsStatusTracker.dismissLatest()
+                    ReadySendAttemptOutcome.Blocked(result.reasonArabic)
+                }
+
                 is ImmediateDispatchResult.FailedImmediately -> {
                     // Allow immediate retry after fixing the root cause.
                     if (lastSubmittedFingerprint == fingerprint) {

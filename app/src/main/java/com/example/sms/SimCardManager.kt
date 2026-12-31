@@ -73,8 +73,11 @@ class SimCardManager(private val context: Context) {
     }
 
     fun resolveSimLabel(subscriptionId: Int): String {
-        if (subscriptionId == -1) return "الشريحة الافتراضية"
         val detection = getActiveSims()
+        if (subscriptionId == -1) {
+            return detection.sims.firstOrNull()?.formattedTitle
+                ?: if (detection.hasPermission) "لا توجد شريحة نشطة" else "بانتظار صلاحية قراءة الشريحة"
+        }
         return detection.sims.firstOrNull { it.subscriptionId == subscriptionId }?.formattedTitle
             ?: "شريحة #$subscriptionId"
     }

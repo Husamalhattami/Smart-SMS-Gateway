@@ -13,7 +13,7 @@ const CORS_HEADERS: Record<string, string> = {
 
 const IDENTIFIER_REGEX = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const OTP_TABLE = "otp_requests";
-const ALLOWED_OTP_STATUSES = new Set(["processing", "sent", "failed", "retrying"]);
+const ALLOWED_OTP_STATUSES = new Set(["pending", "processing", "sent", "failed", "retrying"]);
 const ALLOWED_SOURCE_APPS = new Set([
   "smart_worker",
   "smart_worker_account",
@@ -194,24 +194,51 @@ Deno.serve(async (req: Request) => {
   try {
     // 1. Health check (returns counts only — never leaks OTP codes or phone numbers)
     if (action === "ping" || action === "health") {
-      const q = `${basePath}?${encodeURIComponent(statusCol)}=in.(pending,PENDING)&is_authorized=eq.true&select=id,source_app&limit=50`;
-      const res = await fetch(q, { method: "GET", headers: serviceHeaders });
-      const text = await res.text();
-      if (!res.ok) {
+      const [pendingRes, processingRes] = await Promise.all([
+        fetch(`${basePath}?${encodeURIComponent(statusCol)}=in.(pending,PENDING)&is_authorized=eq.true&select=id,source_app&limit=100`, {
+          method: "GET",
+          headers: serviceHeaders,
+        }),
+        fetch(`${basePath}?${encodeURIComponent(statusCol)}=eq.processing&select=id,updated_at,created_at&limit=100`, {
+          method: "GET",
+          headers: serviceHeaders,
+        }),
+      ]);
+      const pendingText = await pendingRes.text();
+      if (!pendingRes.ok) {
         return jsonResponse(
-          { code: "OTP_HEALTH_ERROR", details: text.slice(0, 200) },
-          res.status,
+          { code: "OTP_HEALTH_ERROR", details: pendingText.slice(0, 200) },
+          pendingRes.status,
         );
       }
-      const parsed = safeJsonParse(text);
-      const rows = Array.isArray(parsed) ? (parsed as Record<string, unknown>[]) : [];
-      const allowedCount = rows.filter(isAllowedSourceApp).length;
-      const untrustedCount = rows.length - allowedCount;
+      const pendingParsed = safeJsonParse(pendingText);
+      const pendingRows = Array.isArray(pendingParsed) ? (pendingParsed as Record<string, unknown>[]) : [];
+      const allowedCount = pendingRows.filter(isAllowedSourceApp).length;
+      const untrustedCount = pendingRows.length - allowedCount;
+
+      let processingCount = 0;
+      let stuckProcessingCount = 0;
+      if (processingRes.ok) {
+        const procParsed = safeJsonParse(await processingRes.text());
+        const procRows = Array.isArray(procParsed) ? (procParsed as Record<string, unknown>[]) : [];
+        processingCount = procRows.length;
+        const staleCutoffMs = Date.now() - 3 * 60 * 1000;
+        stuckProcessingCount = procRows.filter((row) => {
+          const ts = typeof row["updated_at"] === "string"
+            ? row["updated_at"]
+            : (typeof row["created_at"] === "string" ? row["created_at"] : "");
+          const parsedTs = ts ? Date.parse(ts) : NaN;
+          return !Number.isNaN(parsedTs) && parsedTs <= staleCutoffMs;
+        }).length;
+      }
 
       return jsonResponse({
         ok: true,
         service: "otp-sms-gateway",
         table: OTP_TABLE,
+        pending: allowedCount,
+        processing: processingCount,
+        stuck_processing: stuckProcessingCount,
         pendingAuthorizedCount: allowedCount,
         untrustedSourceCount: untrustedCount,
       });
@@ -389,17 +416,32 @@ Deno.serve(async (req: Request) => {
       if (typeof body["gatewayId"] === "string" && body["gatewayId"].trim()) {
         payload["gateway_id"] = body["gatewayId"].trim().slice(0, 64);
       }
+      if (typeof body["templateKey"] === "string" && body["templateKey"].trim()) {
+        payload["template_key"] = body["templateKey"].trim().slice(0, 80);
+      }
+      if (typeof body["templateVersion"] === "number" && Number.isFinite(body["templateVersion"])) {
+        payload["template_version"] = Math.max(0, Math.trunc(body["templateVersion"]));
+      }
+      if (typeof body["providerMessageId"] === "string" && body["providerMessageId"].trim()) {
+        payload["provider_message_id"] = body["providerMessageId"].trim().slice(0, 120);
+      }
       if (attemptId) {
         payload["attempt_id"] = attemptId;
       }
       if (status === "sent") {
         payload["is_uncertain"] = false;
+      } else if (status === "pending") {
+        payload["is_uncertain"] = false;
       } else if (isUncertain) {
         payload["is_uncertain"] = true;
       }
 
-      // Never downgrade an already 'sent' OTP row back to processing/retrying/failed
-      const guardSent = status === "sent" ? "" : `&${encodeURIComponent(statusCol)}=neq.sent`;
+      // Never downgrade an already 'sent' OTP row back to processing/retrying/failed.
+      // Only allow reverting back to 'pending' if the row is still 'processing' with sent_at IS NULL
+      // (used strictly when no active/ready SIM existed before calling SmsManager).
+      const guardSent = status === "pending"
+        ? `&${encodeURIComponent(statusCol)}=eq.processing&sent_at=is.null`
+        : (status === "sent" ? "" : `&${encodeURIComponent(statusCol)}=neq.sent`);
       // Reject late callbacks from an older attempt_id when the row already tracks a newer attempt_id
       const guardAttempt = attemptId
         ? `&or=(attempt_id.is.null,attempt_id.eq.${encodeURIComponent(attemptId)})`
@@ -412,6 +454,9 @@ Deno.serve(async (req: Request) => {
       };
 
       const optionalCols = [
+        "provider_message_id",
+        "template_version",
+        "template_key",
         "attempt_id",
         "is_uncertain",
         "gateway_id",
@@ -421,7 +466,7 @@ Deno.serve(async (req: Request) => {
         "sent_at",
       ];
       let currentPayload: Record<string, unknown> = { ...payload };
-      let includeAttemptGuard = Boolean(attemptId);
+      let includeAttemptGuard = Boolean(attemptId) && status !== "pending";
       let res = await fetch(`${baseUpdateUrl}${includeAttemptGuard ? guardAttempt : ""}`, {
         method: "PATCH",
         headers: patchHeaders,
