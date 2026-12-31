@@ -173,7 +173,9 @@ data class TemplateRenderValidationResult(
  */
 object ReadyMessageCatalog {
 
+    private val doubleBracePlaceholderRegex = Regex("""\{\{([a-zA-Z0-9_]+)\}\}""")
     private val placeholderRegex = Regex("\\{([a-zA-Z0-9_]+)\\}")
+    private val anyPlaceholderRegex = Regex("""\{\{([a-zA-Z0-9_]+)\}\}|\{([a-zA-Z0-9_]+)\}""")
     // Supabase message_templates uses {{?KEY}}...{{/KEY}} for optional sections.
     private val optionalBlockRegex = Regex(
         """\{\{\?([a-zA-Z0-9_]+)\}\}(.*?)\{\{/\1\}\}""",
@@ -290,8 +292,8 @@ object ReadyMessageCatalog {
     val templates: List<ReadyMessageTemplate> = emptyList()
 
     fun extractPlaceholders(body: String): List<String> {
-        return placeholderRegex.findAll(body)
-            .map { it.groupValues[1] }
+        return anyPlaceholderRegex.findAll(body)
+            .map { match -> match.groupValues[1].ifEmpty { match.groupValues[2] } }
             .distinct()
             .toList()
     }
@@ -348,7 +350,13 @@ object ReadyMessageCatalog {
             }
         }
 
-        return placeholderRegex.replace(withoutOptionalBlocks) { match ->
+        // Replace double-brace {{VAR}} first so inner {VAR} is never consumed before outer braces.
+        val afterDoubleBraces = doubleBracePlaceholderRegex.replace(withoutOptionalBlocks) { match ->
+            val key = match.groupValues[1]
+            resolveVariableValue(key, values) ?: match.value
+        }
+
+        return placeholderRegex.replace(afterDoubleBraces) { match ->
             val key = match.groupValues[1]
             resolveVariableValue(key, values) ?: match.value
         }

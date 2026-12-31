@@ -62,4 +62,21 @@ class CentralTemplateConditionalBlocksTest {
         assertEquals("رمز التفعيل: 482910", result.renderedText)
         assertTrue(result.remainingPlaceholders.isEmpty())
     }
+
+    @Test
+    fun `extracts and renders single and double brace PLAN_NAME in the same message without duplicates`() {
+        val body = "باقة {PLAN_NAME} — تم تأكيد {{PLAN_NAME}} بنجاح."
+
+        assertEquals(listOf("PLAN_NAME"), ReadyMessageCatalog.extractPlaceholders(body))
+
+        val rendered = ReadyMessageCatalog.renderTemplate(
+            body,
+            mapOf("PLAN_NAME" to "الشهريه")
+        )
+
+        assertEquals("باقة الشهريه — تم تأكيد الشهريه بنجاح.", rendered)
+        assertFalse(rendered.contains("{"))
+        assertFalse(rendered.contains("}"))
+        assertTrue(ReadyMessageCatalog.findUnfilledPlaceholders(rendered).isEmpty())
+    }
 }
